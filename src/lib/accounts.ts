@@ -12,7 +12,10 @@ export function natureLabel(nature: number): string {
   return NATURES.find((n) => n.value === nature)?.label ?? String(nature);
 }
 
-export const TYPE_LABEL: Record<AccountType, string> = { synthetic: "Sintética", analytic: "Analítica" };
+export const TYPE_LABEL: Record<AccountType, string> = {
+  synthetic: "Sintética",
+  analytic: "Analítica",
+};
 
 export const CODE_RE = /^\d+(\.\d+)*$/;
 
@@ -57,27 +60,45 @@ export interface ParentInfo {
 }
 
 /** Rules for an account typed into the form. Returns the problems found; empty means valid. */
-export function validateNewAccount(input: NewAccountInput, parent: ParentInfo | null, existingCodes: ReadonlySet<string>): string[] {
+export function validateNewAccount(
+  input: NewAccountInput,
+  parent: ParentInfo | null,
+  existingCodes: ReadonlySet<string>,
+): string[] {
   const errors: string[] = [];
   const code = input.code.trim();
-  if (!CODE_RE.test(code)) errors.push("O código deve conter apenas números separados por pontos (ex.: 1.01.01.02.0001).");
+  if (!CODE_RE.test(code))
+    errors.push("O código deve conter apenas números separados por pontos (ex.: 1.01.01.02.0001).");
   else {
     if (existingCodes.has(code)) errors.push(`O código ${code} já existe nesta entidade.`);
     const impliedParent = expectedParentCode(code);
-    if (parent === null && impliedParent !== null) errors.push(`Selecione a conta superior ${impliedParent}.`);
-    if (parent !== null && impliedParent !== parent.code) errors.push(`O código deve ser ${parent.code} seguido de um único novo segmento (ex.: ${parent.code}.01).`);
+    if (parent === null && impliedParent !== null)
+      errors.push(`Selecione a conta superior ${impliedParent}.`);
+    if (parent !== null && impliedParent !== parent.code)
+      errors.push(
+        `O código deve ser ${parent.code} seguido de um único novo segmento (ex.: ${parent.code}.01).`,
+      );
   }
-  if (parent !== null && parent.accountType !== "synthetic") errors.push("A conta superior deve ser sintética.");
+  if (parent !== null && parent.accountType !== "synthetic")
+    errors.push("A conta superior deve ser sintética.");
   if (!input.description.trim()) errors.push("Informe a descrição.");
   if (!NATURES.some((n) => n.value === input.nature)) errors.push("Selecione a natureza.");
-  if (input.accountType === "analytic" && !/^[A-Z]{3}$/.test(input.currency ?? "")) errors.push("Contas analíticas precisam de uma moeda (ex.: BRL).");
+  if (input.accountType === "analytic" && !/^[A-Z]{3}$/.test(input.currency ?? ""))
+    errors.push("Contas analíticas precisam de uma moeda (ex.: BRL).");
   return errors;
 }
 
 /** Next free code under a parent, keeping the width its siblings already use. */
-export function suggestNextChildCode(parentCode: string | null, siblingCodes: readonly string[], type: AccountType): string {
-  const lasts = siblingCodes.map((c) => codeSegments(c).at(-1) ?? "").filter((s) => /^\d+$/.test(s));
-  const sameWidth = type === "analytic" ? lasts.filter((s) => s.length >= 4) : lasts.filter((s) => s.length < 4);
+export function suggestNextChildCode(
+  parentCode: string | null,
+  siblingCodes: readonly string[],
+  type: AccountType,
+): string {
+  const lasts = siblingCodes
+    .map((c) => codeSegments(c).at(-1) ?? "")
+    .filter((s) => /^\d+$/.test(s));
+  const sameWidth =
+    type === "analytic" ? lasts.filter((s) => s.length >= 4) : lasts.filter((s) => s.length < 4);
   const pool = sameWidth.length > 0 ? sameWidth : lasts;
   const width = pool[0]?.length ?? (parentCode === null ? 1 : type === "analytic" ? 4 : 2);
   const next = pool.reduce((max, s) => Math.max(max, Number(s)), 0) + 1;
@@ -91,7 +112,9 @@ export interface TreeNode<T> {
   depth: number;
 }
 
-export function buildTree<T extends { id: string; parent_id: string | null; code: string }>(rows: readonly T[]): TreeNode<T>[] {
+export function buildTree<T extends { id: string; parent_id: string | null; code: string }>(
+  rows: readonly T[],
+): TreeNode<T>[] {
   const nodes = new Map<string, TreeNode<T>>();
   for (const row of rows) nodes.set(row.id, { row, children: [], depth: 0 });
   const roots: TreeNode<T>[] = [];

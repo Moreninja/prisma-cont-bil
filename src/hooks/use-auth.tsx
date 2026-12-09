@@ -45,7 +45,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   if (loading) {
-    return <div className="flex min-h-screen items-center justify-center text-sm text-muted-foreground">Carregando…</div>;
+    return (
+      <div className="flex min-h-screen items-center justify-center text-sm text-muted-foreground">
+        Carregando…
+      </div>
+    );
   }
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

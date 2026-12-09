@@ -56,9 +56,13 @@ interface DbError {
 }
 
 /** Turns a database refusal into a sentence the user can act on. */
-export function friendlyError(error: unknown, fallback = "Não foi possível concluir a operação."): string {
+export function friendlyError(
+  error: unknown,
+  fallback = "Não foi possível concluir a operação.",
+): string {
   const e = (error ?? {}) as DbError;
-  if (e.code === "23503") return "Este registro está em uso por outros cadastros ou lançamentos e não pode ser excluído. Inative-o.";
+  if (e.code === "23503")
+    return "Este registro está em uso por outros cadastros ou lançamentos e não pode ser excluído. Inative-o.";
   if (e.code === "23505") return "Já existe um registro com esse código ou nome.";
   if (e.code === "42501") return "Você não tem permissão para esta operação.";
   return e.message && e.message.length < 240 ? e.message : fallback;

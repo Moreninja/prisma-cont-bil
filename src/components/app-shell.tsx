@@ -1,11 +1,35 @@
 import { useState } from "react";
 import { Link, Outlet, useNavigate } from "@tanstack/react-router";
 import {
-  Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader,
-  SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger,
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarTrigger,
 } from "@/components/ui/sidebar";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
@@ -88,9 +112,17 @@ function EntityPicker() {
             >
               <div className="grid gap-1.5">
                 <Label htmlFor="entity-name">Nome</Label>
-                <Input id="entity-name" required value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="Ex.: Empresa LTDA" />
+                <Input
+                  id="entity-name"
+                  required
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="Ex.: Empresa LTDA"
+                />
               </div>
-              <Button type="submit" disabled={busy}>{busy ? "Criando…" : "Criar"}</Button>
+              <Button type="submit" disabled={busy}>
+                {busy ? "Criando…" : "Criar"}
+              </Button>
             </form>
           </DialogContent>
         </Dialog>
@@ -129,7 +161,10 @@ export function AppShell() {
                               <item.icon className="size-4" />
                               <span className="flex-1">{item.title}</span>
                               {item.pendingPhase !== undefined && (
-                                <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
+                                <Badge
+                                  variant="outline"
+                                  className="text-[10px] font-normal text-muted-foreground"
+                                >
                                   Fase {item.pendingPhase}
                                 </Badge>
                               )}

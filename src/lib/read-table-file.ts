@@ -20,13 +20,22 @@ export async function readTableFile(file: File): Promise<TableFile> {
       const content = await page.getTextContent();
       for (const item of content.items) {
         if (!("str" in item)) continue;
-        items.push({ text: item.str, x: Number(item.transform[4] ?? 0), y: Number(item.transform[5] ?? 0), page: p });
+        items.push({
+          text: item.str,
+          x: Number(item.transform[4] ?? 0),
+          y: Number(item.transform[5] ?? 0),
+          page: p,
+        });
       }
     }
-    if (items.length === 0) throw new Error("Este PDF não contém texto (parece digitalizado). Exporte o plano de contas em PDF de texto, CSV ou Excel.");
+    if (items.length === 0)
+      throw new Error(
+        "Este PDF não contém texto (parece digitalizado). Exporte o plano de contas em PDF de texto, CSV ou Excel.",
+      );
     const { rows, repeatedLinesDropped } = pdfItemsToGrid(items);
     const notes = [`${doc.numPages} página(s) lidas.`];
-    if (repeatedLinesDropped > 0) notes.push(`${repeatedLinesDropped} linha(s) de cabeçalho repetido foram ignoradas.`);
+    if (repeatedLinesDropped > 0)
+      notes.push(`${repeatedLinesDropped} linha(s) de cabeçalho repetido foram ignoradas.`);
     return { grid: rows, notes };
   }
   if (name.endsWith(".xlsx") || name.endsWith(".xls")) {
@@ -36,8 +45,13 @@ export async function readTableFile(file: File): Promise<TableFile> {
     const sheet = sheetName ? book.Sheets[sheetName] : undefined;
     if (!sheet) throw new Error("A planilha está vazia.");
     const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: false, defval: "" });
-    const grid = raw.map((r) => r.map((c) => String(c ?? "").trim())).filter((r) => r.some((c) => c !== ""));
-    const notes = book.SheetNames.length > 1 ? [`Foi lida a primeira aba ("${sheetName}") de ${book.SheetNames.length}.`] : [];
+    const grid = raw
+      .map((r) => r.map((c) => String(c ?? "").trim()))
+      .filter((r) => r.some((c) => c !== ""));
+    const notes =
+      book.SheetNames.length > 1
+        ? [`Foi lida a primeira aba ("${sheetName}") de ${book.SheetNames.length}.`]
+        : [];
     return { grid, notes };
   }
   if (name.endsWith(".csv") || name.endsWith(".txt")) {

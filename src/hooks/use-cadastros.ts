@@ -23,7 +23,12 @@ export function useAccounts(entityId: string) {
     queryFn: async () => {
       const all: Account[] = [];
       for (let from = 0; ; from += PAGE) {
-        const { data, error } = await supabase.from("chart_of_accounts").select("*").eq("entity_id", entityId).order("code").range(from, from + PAGE - 1);
+        const { data, error } = await supabase
+          .from("chart_of_accounts")
+          .select("*")
+          .eq("entity_id", entityId)
+          .order("code")
+          .range(from, from + PAGE - 1);
         if (error) throw error;
         all.push(...data);
         if (data.length < PAGE) break;
@@ -37,7 +42,13 @@ export function useBankAccounts(entityId: string) {
   return useQuery({
     queryKey: keys.bankAccounts(entityId),
     queryFn: async () => {
-      const { data, error } = await supabase.from("bank_accounts").select("*").eq("entity_id", entityId).order("institution_name").order("name").range(0, PAGE - 1);
+      const { data, error } = await supabase
+        .from("bank_accounts")
+        .select("*")
+        .eq("entity_id", entityId)
+        .order("institution_name")
+        .order("name")
+        .range(0, PAGE - 1);
       if (error) throw error;
       return data;
     },
@@ -50,7 +61,12 @@ export function useContacts(entityId: string) {
     queryFn: async () => {
       const all: Contact[] = [];
       for (let from = 0; ; from += PAGE) {
-        const { data, error } = await supabase.from("contacts").select("*").eq("entity_id", entityId).order("legal_name").range(from, from + PAGE - 1);
+        const { data, error } = await supabase
+          .from("contacts")
+          .select("*")
+          .eq("entity_id", entityId)
+          .order("legal_name")
+          .range(from, from + PAGE - 1);
         if (error) throw error;
         all.push(...data);
         if (data.length < PAGE) break;
@@ -64,7 +80,12 @@ export function useCategories(entityId: string) {
   return useQuery({
     queryKey: keys.categories(entityId),
     queryFn: async () => {
-      const { data, error } = await supabase.from("financial_categories").select("*").eq("entity_id", entityId).order("name").range(0, PAGE - 1);
+      const { data, error } = await supabase
+        .from("financial_categories")
+        .select("*")
+        .eq("entity_id", entityId)
+        .order("name")
+        .range(0, PAGE - 1);
       if (error) throw error;
       return data;
     },

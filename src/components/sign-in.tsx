@@ -24,7 +24,9 @@ export function SignIn() {
       if (mode === "in") await signIn(email, password);
       else {
         await signUp(email, password);
-        setNotice("Conta criada. Se a confirmação por e-mail estiver ativa, verifique sua caixa de entrada antes de entrar.");
+        setNotice(
+          "Conta criada. Se a confirmação por e-mail estiver ativa, verifique sua caixa de entrada antes de entrar.",
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Não foi possível continuar.");
@@ -53,30 +55,65 @@ export function SignIn() {
               <form className="grid gap-3" onSubmit={(e) => submit("in", e)}>
                 <div className="grid gap-1.5">
                   <Label htmlFor="si-email">E-mail</Label>
-                  <Input id="si-email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="voce@exemplo.com" autoComplete="email" />
+                  <Input
+                    id="si-email"
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="voce@exemplo.com"
+                    autoComplete="email"
+                  />
                 </div>
                 <div className="grid gap-1.5">
                   <Label htmlFor="si-pass">Senha</Label>
-                  <Input id="si-pass" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
+                  <Input
+                    id="si-pass"
+                    type="password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="current-password"
+                  />
                 </div>
                 {error && <p className="text-sm text-destructive">{error}</p>}
                 {notice && <p className="text-sm text-positive">{notice}</p>}
-                <Button type="submit" disabled={busy}>{busy ? "Entrando…" : "Entrar"}</Button>
+                <Button type="submit" disabled={busy}>
+                  {busy ? "Entrando…" : "Entrar"}
+                </Button>
               </form>
             </TabsContent>
             <TabsContent value="up">
               <form className="grid gap-3" onSubmit={(e) => submit("up", e)}>
                 <div className="grid gap-1.5">
                   <Label htmlFor="su-email">E-mail</Label>
-                  <Input id="su-email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="voce@exemplo.com" autoComplete="email" />
+                  <Input
+                    id="su-email"
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="voce@exemplo.com"
+                    autoComplete="email"
+                  />
                 </div>
                 <div className="grid gap-1.5">
                   <Label htmlFor="su-pass">Senha</Label>
-                  <Input id="su-pass" type="password" required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
+                  <Input
+                    id="su-pass"
+                    type="password"
+                    required
+                    minLength={6}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
                 </div>
                 {error && <p className="text-sm text-destructive">{error}</p>}
                 {notice && <p className="text-sm text-positive">{notice}</p>}
-                <Button type="submit" disabled={busy}>{busy ? "Criando…" : "Criar conta"}</Button>
+                <Button type="submit" disabled={busy}>
+                  {busy ? "Criando…" : "Criar conta"}
+                </Button>
               </form>
             </TabsContent>
           </Tabs>

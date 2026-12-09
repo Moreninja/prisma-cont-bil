@@ -1,4 +1,11 @@
-import { CODE_RE, compareCodes, codeSegments, expectedLevel, expectedParentCode, type AccountType } from "./accounts";
+import {
+  CODE_RE,
+  compareCodes,
+  codeSegments,
+  expectedLevel,
+  expectedParentCode,
+  type AccountType,
+} from "./accounts";
 
 export interface RawAccountRow {
   /** 1-based position in the source file, for the review screen. */
@@ -12,7 +19,8 @@ export interface RawAccountRow {
   nature: string;
 }
 
-export type ChartField = "code" | "description" | "type" | "currency" | "parentCode" | "level" | "nature";
+export type ChartField =
+  "code" | "description" | "type" | "currency" | "parentCode" | "level" | "nature";
 export const CHART_FIELDS: { key: ChartField; label: string; required: boolean }[] = [
   { key: "code", label: "Código", required: true },
   { key: "description", label: "Descrição", required: true },
@@ -77,11 +85,30 @@ function validNature(value: string): boolean {
 }
 
 /** Finds every inconsistency without changing anything. `existingCodes` are the codes already in the entity. */
-export function analyzeChartImport(rows: readonly RawAccountRow[], existingCodes: ReadonlySet<string>): Issue[] {
+export function analyzeChartImport(
+  rows: readonly RawAccountRow[],
+  existingCodes: ReadonlySet<string>,
+): Issue[] {
   const issues: Issue[] = [];
-  const add = (rowIndex: number, kind: IssueKind, severity: Severity, message: string, options: Decision[], extra: Partial<Issue> = {}) => {
+  const add = (
+    rowIndex: number,
+    kind: IssueKind,
+    severity: Severity,
+    message: string,
+    options: Decision[],
+    extra: Partial<Issue> = {},
+  ) => {
     const row = rows[rowIndex];
-    issues.push({ id: `${rowIndex}:${kind}`, rowIndex, code: row?.code ?? "", kind, severity, message, options, ...extra });
+    issues.push({
+      id: `${rowIndex}:${kind}`,
+      rowIndex,
+      code: row?.code ?? "",
+      kind,
+      severity,
+      message,
+      options,
+      ...extra,
+    });
   };
 
   const firstByCode = new Map<string, number>();
@@ -103,23 +130,45 @@ export function analyzeChartImport(rows: readonly RawAccountRow[], existingCodes
   rows.forEach((row, i) => {
     const code = row.code.trim();
     if (!CODE_RE.test(code)) {
-      add(i, "invalid_code", "blocking", `Linha ${row.line}: código "${row.code}" inválido.`, ["skip"]);
+      add(i, "invalid_code", "blocking", `Linha ${row.line}: código "${row.code}" inválido.`, [
+        "skip",
+      ]);
       return;
     }
     if (firstByCode.get(code) !== i) {
-      add(i, "duplicate_in_file", "blocking", `Código ${code} repetido no arquivo (linha ${row.line}).`, ["skip"]);
+      add(
+        i,
+        "duplicate_in_file",
+        "blocking",
+        `Código ${code} repetido no arquivo (linha ${row.line}).`,
+        ["skip"],
+      );
       return;
     }
     if (existingCodes.has(code)) {
-      add(i, "already_exists", "info", `${code} já existe no plano de contas e não será importada novamente.`, []);
+      add(
+        i,
+        "already_exists",
+        "info",
+        `${code} já existe no plano de contas e não será importada novamente.`,
+        [],
+      );
       return;
     }
-    if (!row.description.trim()) add(i, "missing_description", "blocking", `${code} está sem descrição.`, ["skip"]);
+    if (!row.description.trim())
+      add(i, "missing_description", "blocking", `${code} está sem descrição.`, ["skip"]);
 
     const type = normalizeType(row.type);
     if (type === null) {
       const suggested = childrenOf.has(code) ? "S" : "A";
-      add(i, "invalid_type", "blocking", `${code}: tipo "${row.type}" não reconhecido.`, ["suggest", "skip"], { field: "type", original: row.type, suggested });
+      add(
+        i,
+        "invalid_type",
+        "blocking",
+        `${code}: tipo "${row.type}" não reconhecido.`,
+        ["suggest", "skip"],
+        { field: "type", original: row.type, suggested },
+      );
     }
 
     const impliedLevel = expectedLevel(code);
@@ -127,9 +176,23 @@ export function analyzeChartImport(rows: readonly RawAccountRow[], existingCodes
     if (level === "") {
       // absent column: the level implied by the code is used and shown in the preview
     } else if (!/^\d+$/.test(level)) {
-      add(i, "level_mismatch", "blocking", `${code}: nível "${row.level}" inválido.`, ["suggest", "skip"], { field: "level", original: row.level, suggested: String(impliedLevel) });
+      add(
+        i,
+        "level_mismatch",
+        "blocking",
+        `${code}: nível "${row.level}" inválido.`,
+        ["suggest", "skip"],
+        { field: "level", original: row.level, suggested: String(impliedLevel) },
+      );
     } else if (Number(level) !== impliedLevel) {
-      add(i, "level_mismatch", "choice", `${code} está com nível ${level}; pelo código seria nível ${impliedLevel}.`, ["keep", "suggest"], { field: "level", original: level, suggested: String(impliedLevel) });
+      add(
+        i,
+        "level_mismatch",
+        "choice",
+        `${code} está com nível ${level}; pelo código seria nível ${impliedLevel}.`,
+        ["keep", "suggest"],
+        { field: "level", original: level, suggested: String(impliedLevel) },
+      );
     }
 
     const impliedParent = expectedParentCode(code);
@@ -140,21 +203,48 @@ export function analyzeChartImport(rows: readonly RawAccountRow[], existingCodes
       effectiveParent = null;
     } else if (parent !== "" && parent !== impliedParent) {
       if (known(parent)) {
-        add(i, "parent_mismatch", "choice", `${code} aponta para a conta superior ${parent}; pelo código seria ${impliedParent}.`, ["keep", "suggest"], { field: "parentCode", original: parent, suggested: impliedParent });
+        add(
+          i,
+          "parent_mismatch",
+          "choice",
+          `${code} aponta para a conta superior ${parent}; pelo código seria ${impliedParent}.`,
+          ["keep", "suggest"],
+          { field: "parentCode", original: parent, suggested: impliedParent },
+        );
       } else {
         effectiveParent = impliedParent;
-        add(i, "parent_missing", "blocking", `${code} aponta para a conta superior ${parent}, que não existe.`, known(impliedParent) ? ["suggest", "skip"] : ["skip"], { field: "parentCode", original: parent, suggested: impliedParent });
+        add(
+          i,
+          "parent_missing",
+          "blocking",
+          `${code} aponta para a conta superior ${parent}, que não existe.`,
+          known(impliedParent) ? ["suggest", "skip"] : ["skip"],
+          { field: "parentCode", original: parent, suggested: impliedParent },
+        );
       }
     } else if (!known(impliedParent)) {
-      add(i, "parent_missing", "blocking", `${code}: a conta superior ${impliedParent} não existe no arquivo nem no plano atual.`, ["skip"]);
+      add(
+        i,
+        "parent_missing",
+        "blocking",
+        `${code}: a conta superior ${impliedParent} não existe no arquivo nem no plano atual.`,
+        ["skip"],
+      );
     }
     if (effectiveParent !== null && typeOf(effectiveParent) === "analytic") {
-      add(i, "parent_not_synthetic", "blocking", `${code}: a conta superior ${effectiveParent} é analítica e não pode ter subordinadas.`, ["skip"]);
+      add(
+        i,
+        "parent_not_synthetic",
+        "blocking",
+        `${code}: a conta superior ${effectiveParent} é analítica e não pode ter subordinadas.`,
+        ["skip"],
+      );
     }
 
     if (!validNature(row.nature)) {
       const parentIndex = impliedParent ? firstByCode.get(impliedParent) : undefined;
-      const parentNature = parentIndex === undefined ? "" : (rows[parentIndex]?.nature.trim() ?? "");
+      const parentNature =
+        parentIndex === undefined ? "" : (rows[parentIndex]?.nature.trim() ?? "");
       const suggested = validNature(parentNature) ? parentNature : undefined;
       add(
         i,
@@ -167,7 +257,14 @@ export function analyzeChartImport(rows: readonly RawAccountRow[], existingCodes
     }
 
     if (type === "analytic" && !/^[A-Za-z]{3}$/.test(row.currency.trim())) {
-      add(i, "missing_currency", "choice", `${code} é analítica e está sem moeda.`, ["keep", "suggest"], { field: "currency", original: row.currency.trim(), suggested: "BRL" });
+      add(
+        i,
+        "missing_currency",
+        "choice",
+        `${code} é analítica e está sem moeda.`,
+        ["keep", "suggest"],
+        { field: "currency", original: row.currency.trim(), suggested: "BRL" },
+      );
     }
   });
 
@@ -182,15 +279,28 @@ export function analyzeChartImport(rows: readonly RawAccountRow[], existingCodes
   for (const [parent, list] of siblings) {
     if (parent === "") continue;
     for (const width of new Set(list.map((s) => (codeSegments(s.code).at(-1) ?? "").length))) {
-      const group = list.filter((s) => (codeSegments(s.code).at(-1) ?? "").length === width).sort((a, b) => compareCodes(a.code, b.code));
+      const group = list
+        .filter((s) => (codeSegments(s.code).at(-1) ?? "").length === width)
+        .sort((a, b) => compareCodes(a.code, b.code));
       const numbers = group.map((s) => Number(codeSegments(s.code).at(-1)));
       const missing: string[] = [];
       const last = numbers.at(-1) ?? 0;
-      for (let n = 1; n < last; n++) if (!numbers.includes(n)) missing.push(`${parent}.${String(n).padStart(width, "0")}`);
+      for (let n = 1; n < last; n++)
+        if (!numbers.includes(n)) missing.push(`${parent}.${String(n).padStart(width, "0")}`);
       const first = group[0];
       if (missing.length > 0 && first) {
-        const shown = missing.slice(0, 6).join(", ") + (missing.length > 6 ? ` e mais ${missing.length - 6}` : "");
-        issues.push({ id: `${first.index}:numbering_gap:${width}`, rowIndex: first.index, code: parent, kind: "numbering_gap", severity: "info", message: `Salto de numeração em ${parent}: não há ${shown}.`, options: [] });
+        const shown =
+          missing.slice(0, 6).join(", ") +
+          (missing.length > 6 ? ` e mais ${missing.length - 6}` : "");
+        issues.push({
+          id: `${first.index}:numbering_gap:${width}`,
+          rowIndex: first.index,
+          code: parent,
+          kind: "numbering_gap",
+          severity: "info",
+          message: `Salto de numeração em ${parent}: não há ${shown}.`,
+          options: [],
+        });
       }
     }
   }
@@ -229,7 +339,13 @@ export function resolveChartImport(
       skipped.push({ code: row.code.trim(), reason: "já existe no plano de contas" });
       return;
     }
-    const value = { type: row.type, level: row.level.trim(), parentCode: row.parentCode.trim(), nature: row.nature.trim(), currency: row.currency.trim() };
+    const value = {
+      type: row.type,
+      level: row.level.trim(),
+      parentCode: row.parentCode.trim(),
+      nature: row.nature.trim(),
+      currency: row.currency.trim(),
+    };
     let skip = false;
     let waiting = false;
     for (const issue of rowIssues) {
@@ -239,10 +355,14 @@ export function resolveChartImport(
         pending.push(issue);
         waiting = true;
       } else if (decision === "skip") skip = true;
-      else if (decision === "suggest" && issue.field && issue.suggested !== undefined) value[issue.field] = issue.suggested;
+      else if (decision === "suggest" && issue.field && issue.suggested !== undefined)
+        value[issue.field] = issue.suggested;
     }
     if (skip) {
-      skipped.push({ code: row.code.trim() || `linha ${row.line}`, reason: "deixada de fora por você" });
+      skipped.push({
+        code: row.code.trim() || `linha ${row.line}`,
+        reason: "deixada de fora por você",
+      });
       return;
     }
     if (waiting) return;
@@ -265,10 +385,17 @@ export function resolveChartImport(
   let accounts = candidates;
   for (;;) {
     const codes = new Set(accounts.map((a) => a.code));
-    const next = accounts.filter((a) => a.parent_code === null || codes.has(a.parent_code) || existingCodes.has(a.parent_code));
+    const next = accounts.filter(
+      (a) => a.parent_code === null || codes.has(a.parent_code) || existingCodes.has(a.parent_code),
+    );
     if (next.length === accounts.length) break;
     const kept = new Set(next.map((a) => a.code));
-    for (const a of accounts) if (!kept.has(a.code)) skipped.push({ code: a.code, reason: `a conta superior ${a.parent_code ?? ""} não será importada` });
+    for (const a of accounts)
+      if (!kept.has(a.code))
+        skipped.push({
+          code: a.code,
+          reason: `a conta superior ${a.parent_code ?? ""} não será importada`,
+        });
     accounts = next;
   }
   accounts.sort((a, b) => compareCodes(a.code, b.code));
@@ -280,7 +407,9 @@ export function resolveChartImport(
 export function parseDelimited(text: string): string[][] {
   const clean = text.replace(/^\uFEFF/, "");
   const sample = clean.split(/\r?\n/).slice(0, 10).join("\n");
-  const delimiter = [";", "\t", ","].map((d) => ({ d, n: sample.split(d).length })).sort((a, b) => b.n - a.n)[0]?.d ?? ";";
+  const delimiter =
+    [";", "\t", ","].map((d) => ({ d, n: sample.split(d).length })).sort((a, b) => b.n - a.n)[0]
+      ?.d ?? ";";
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
@@ -326,7 +455,10 @@ export function looksLikeHeader(grid: readonly string[][]): boolean {
 }
 
 /** Guesses which column holds each field, from the titles when there are any and from the contents otherwise. */
-export function guessMapping(grid: readonly string[][], hasHeader: boolean): Partial<Record<ChartField, number>> {
+export function guessMapping(
+  grid: readonly string[][],
+  hasHeader: boolean,
+): Partial<Record<ChartField, number>> {
   const mapping: Partial<Record<ChartField, number>> = {};
   const header = hasHeader ? (grid[0] ?? []).map(plain) : [];
   const body = (hasHeader ? grid.slice(1) : grid).slice(0, 200);
@@ -353,7 +485,8 @@ export function guessMapping(grid: readonly string[][], hasHeader: boolean): Par
     const values = body.map((r) => (r[col] ?? "").trim()).filter((v) => v !== "");
     return values.length === 0 ? 0 : values.filter(test).length / values.length;
   };
-  const free = () => Array.from({ length: width }, (_, c) => c).filter((c) => !Object.values(mapping).includes(c));
+  const free = () =>
+    Array.from({ length: width }, (_, c) => c).filter((c) => !Object.values(mapping).includes(c));
   const pick = (field: ChartField, test: (v: string) => boolean, min = 0.8) => {
     if (mapping[field] !== undefined) return;
     const col = free().find((c) => share(c, test) >= min);
@@ -369,7 +502,11 @@ export function guessMapping(grid: readonly string[][], hasHeader: boolean): Par
   return mapping;
 }
 
-export function gridToRows(grid: readonly string[][], hasHeader: boolean, mapping: Partial<Record<ChartField, number>>): RawAccountRow[] {
+export function gridToRows(
+  grid: readonly string[][],
+  hasHeader: boolean,
+  mapping: Partial<Record<ChartField, number>>,
+): RawAccountRow[] {
   const cell = (row: readonly string[], field: ChartField) => {
     const col = mapping[field];
     return col === undefined ? "" : (row[col] ?? "").trim();
