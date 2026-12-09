@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796822210397,
+      "tag": "0000_fase1_estrutura_fundamental",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796822299438,
+      "tag": "0001_fase1_arquivos_privados",
+      "breakpoints": true
+    }
+  ]
+}
