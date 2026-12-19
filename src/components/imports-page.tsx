@@ -1014,6 +1014,18 @@ export function ImportsPage() {
                       <TableRow key={b.id}>
                         <TableCell>
                           <div className="font-medium text-sm">{b.file_name}</div>
+                          <Badge variant="outline">
+                            {b.status === "confirmed"
+                              ? b.balance_diff
+                                ? "Com ressalvas"
+                                : "Concluído"
+                              : b.status === "deleting"
+                                ? "Exclusão incompleta • repita a exclusão"
+                                : b.status === "cancelled"
+                                  ? "Cancelado"
+                                  : (b.status === "failed" ? "Falha" : "Processando") +
+                                    " • reenvie a mesma seleção para retomar"}
+                          </Badge>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                             <Badge variant="outline" className="text-[10px]">
                               {b.format.toUpperCase()}

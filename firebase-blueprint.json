@@ -1,5 +1,6 @@
 {
   "entities": {
+    "Control": {"type":"object","properties":{"entityId":{"type":"string"},"ownerId":{"type":"string"},"kind":{"type":"string"},"name":{"type":"string"},"date":{"type":"string"},"amount":{"type":"integer"},"data":{"type":"object"},"updatedAt":{"type":"string","format":"date-time"}}},
     "UserSettings": {
       "title": "UserSettings",
       "description": "Private per-user preferences and active accounting entity selection.",
@@ -469,7 +470,7 @@
         },
         "status": {
           "type": "string",
-          "enum": ["confirmed", "cancelled"],
+          "enum": ["confirmed", "cancelled","processing","failed","deleting"],
           "maxLength": 16
         },
         "createdAt": {
@@ -554,6 +555,7 @@
           "type": "string",
           "maxLength": 120
         },
+        "amountCents": {"type":"integer"},
         "amount": {
           "type": "number"
         },
@@ -760,6 +762,7 @@
           "type": "string",
           "maxLength": 200
         },
+        "amountCents": {"type":"integer"},
         "amount": {
           "type": "number"
         },
@@ -870,6 +873,7 @@
           "type": "string",
           "maxLength": 160
         },
+        "amountCents": {"type":"integer"},
         "amount": {
           "type": "number"
         },
@@ -1014,6 +1018,8 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "debitCents": {"type":"integer"},
+        "creditCents":{"type":"integer"},
         "debit": {
           "type": "number"
         },
@@ -1055,6 +1061,7 @@
     }
   },
   "firestore": {
+    "/entities/{entityId}/controls/{controlId}": {"schema":{"$ref":"#/entities/Control"},"description":"Entity-specific settings, reconciliation, planning and audit events."},
     "/user_settings/{userId}": {
       "schema": { "$ref": "#/entities/UserSettings" },
       "description": "Private user settings document keyed by Firebase Auth UID."

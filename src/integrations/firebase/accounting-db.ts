@@ -1,9 +1,11 @@
+import { readAll, audit, controlRef, writeControl } from "./controls";
+import { cents, schedule } from "@/lib/posting";
 import {
   collection,
   deleteDoc,
   doc,
-  getDocs,
-  limit,
+  runTransaction,
+  type Transaction,
   query,
   serverTimestamp,
   setDoc,
@@ -152,7 +154,7 @@ function sanitizeCurrency(value: string): string {
 }
 
 function roundMoney(n: number): number {
-  return Number(n.toFixed(2));
+  return cents(n) / 100;
 }
 
 // ---- Classification Rules ----
@@ -166,9 +168,8 @@ export async function listClassificationRules(
     const q = query(
       collection(db, "entities", entityId, "classification_rules"),
       where("ownerId", "==", ownerId),
-      limit(500),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -296,9 +297,8 @@ export async function listFinancialTransactions(
     const q = query(
       collection(db, "entities", entityId, "financial_transactions"),
       where("ownerId", "==", ownerId),
-      limit(5000),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -354,9 +354,8 @@ export async function listFinancialSplits(
     const q = query(
       collection(db, "entities", entityId, "financial_splits"),
       where("ownerId", "==", ownerId),
-      limit(5000),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs.map((d) => {
       const data = d.data();
       return {
@@ -386,16 +385,19 @@ export async function syncBankTransactionsToFinancial(
     existingFinancial.map((f) => f.bank_transaction_id).filter((id): id is string => Boolean(id)),
   );
   const toCreate = bankTxns.filter(
-    (b) => b.processing_status !== "ignored" && !linkedIds.has(b.id),
+    (b) =>
+      b.processing_status !== "ignored" &&
+      b.processing_status !== "duplicate" &&
+      !linkedIds.has(b.id),
   );
   if (toCreate.length === 0) return 0;
 
-  const CHUNK = 400;
+  const CHUNK = 6;
   for (let i = 0; i < toCreate.length; i += CHUNK) {
     const slice = toCreate.slice(i, i + CHUNK);
     const wb = writeBatch(db);
     for (const b of slice) {
-      const id = newDocId("ftx");
+      const id = "ft_" + b.id;
       wb.set(doc(db, "entities", entityId, "financial_transactions", id), {
         entityId,
         ownerId,
@@ -408,6 +410,7 @@ export async function syncBankTransactionsToFinancial(
         categoryId: null,
         reference: clipNullable(b.original_history, 200),
         amount: roundMoney(b.amount),
+        amountCents: cents(b.amount),
         currency: sanitizeCurrency(b.currency),
         classificationStatus: b.processing_status === "review" ? "review" : "pending",
         accountingStatus: "pending",
@@ -468,6 +471,7 @@ export async function createManualFinancialTransaction(
       categoryId: input.category_id || null,
       reference: clipNullable(input.reference, 200),
       amount: roundMoney(input.amount),
+      amountCents: cents(input.amount),
       currency: sanitizeCurrency(input.currency),
       classificationStatus: classified ? "classified" : "pending",
       accountingStatus: "pending",
@@ -583,6 +587,7 @@ export async function saveFinancialSplits(
       contactId: s.contact_id || null,
       reference: clipNullable(s.reference, 160),
       amount: roundMoney(s.amount),
+      amountCents: cents(s.amount),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -636,9 +641,8 @@ export async function listJournalEntries(
     const q = query(
       collection(db, "entities", entityId, "journal_entries"),
       where("ownerId", "==", ownerId),
-      limit(2000),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -681,9 +685,8 @@ export async function listJournalEntryLines(
     const q = query(
       collection(db, "entities", entityId, "journal_entry_lines"),
       where("ownerId", "==", ownerId),
-      limit(10000),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -708,103 +711,94 @@ export async function listJournalEntryLines(
   }
 }
 
+interface Posting {
+  entryDate: string;
+  description: string;
+  origin: JournalEntryRecord["origin"];
+  lines: readonly DraftJournalLine[];
+  accountsById: Map<string, ChartAccountLike>;
+  postImmediately: boolean;
+  idempotencyKey?: string | null;
+  reversalOf?: string | null;
+  financialTransactionId?: string | null;
+}
+function writeEntry(
+  t: Transaction,
+  entityId: string,
+  ownerId: string,
+  input: Posting,
+  entryId = newDocId("jrn"),
+) {
+  const check = validateJournalEntryLines(input.lines, input.accountsById);
+  if (input.postImmediately && !check.valid) throw Error(check.error ?? "Lançamento inválido");
+  if (!input.entryDate || new Date(input.entryDate).toISOString().slice(0, 10) !== input.entryDate)
+    throw Error("Data inválida");
+  const common = { entityId, ownerId, createdAt: serverTimestamp(), updatedAt: serverTimestamp() };
+  const total = (key: "debit" | "credit") =>
+    input.lines.reduce((a, l) => a + cents(l[key]), 0) / 100;
+  t.set(doc(db, "entities", entityId, "journal_entries", entryId), {
+    ...common,
+    entryDate: input.entryDate,
+    description: clip(input.description, 300) || "Lançamento contábil",
+    origin: input.origin,
+    status: input.postImmediately ? "posted" : "draft",
+    totalDebit: total("debit"),
+    totalCredit: total("credit"),
+    idempotencyKey: input.idempotencyKey ?? null,
+    reversalOf: input.reversalOf ?? null,
+    reversedBy: null,
+    financialTransactionId: input.financialTransactionId ?? null,
+  });
+  input.lines.forEach((l, i) =>
+    t.set(doc(db, "entities", entityId, "journal_entry_lines", newDocId("jln")), {
+      ...common,
+      entryId,
+      lineNo: i + 1,
+      accountId: l.account_id,
+      debit: cents(l.debit) / 100,
+      credit: cents(l.credit) / 100,
+      debitCents: cents(l.debit),
+      creditCents: cents(l.credit),
+      memo: clipNullable(l.memo, 240),
+      contactId: l.contact_id || null,
+      currency: l.currency ? sanitizeCurrency(l.currency) : null,
+    }),
+  );
+  audit(t, entityId, ownerId, input.description, {
+    lancamento: entryId,
+    origem: input.origin,
+    data: input.entryDate,
+  });
+  return entryId;
+}
 export async function createJournalEntryWithLines(
   entityId: string,
   ownerId: string,
-  input: {
-    entryDate: string;
-    description: string;
-    origin: JournalEntryRecord["origin"];
-    lines: readonly DraftJournalLine[];
-    accountsById: Map<string, ChartAccountLike>;
-    postImmediately: boolean;
-    idempotencyKey?: string | null;
-    reversalOf?: string | null;
-    financialTransactionId?: string | null;
-  },
-): Promise<string> {
-  const validation = validateJournalEntryLines(input.lines, input.accountsById);
-  if (input.postImmediately && !validation.valid) {
-    throw new Error(validation.error ?? "Lançamento contábil inválido.");
-  }
-
-  const totalDebit = roundMoney(input.lines.reduce((acc, l) => acc + Math.max(0, l.debit), 0));
-  const totalCredit = roundMoney(input.lines.reduce((acc, l) => acc + Math.max(0, l.credit), 0));
-
-  const entryId = newDocId("jrn");
-  const entryPath = `entities/${entityId}/journal_entries/${entryId}`;
-
-  // Step 1: Create draft header so journal_entry_lines can verify parent is draft
-  try {
-    await setDoc(doc(db, "entities", entityId, "journal_entries", entryId), {
-      entityId,
-      ownerId,
-      entryDate: input.entryDate,
-      description: clip(input.description, 300) || "Lançamento contábil",
-      origin: input.origin,
-      status: "draft",
-      totalDebit,
-      totalCredit,
-      idempotencyKey: clipNullable(input.idempotencyKey, 128),
-      reversalOf: input.reversalOf ?? null,
-      reversedBy: null,
-      financialTransactionId: input.financialTransactionId ?? null,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, entryPath);
-  }
-
-  // Step 2: Write all double-entry lines
-  const wb = writeBatch(db);
-  input.lines.forEach((line, idx) => {
-    const lineId = newDocId("jln");
-    wb.set(doc(db, "entities", entityId, "journal_entry_lines", lineId), {
-      entityId,
-      ownerId,
-      entryId,
-      lineNo: idx + 1,
-      accountId: line.account_id,
-      debit: roundMoney(line.debit),
-      credit: roundMoney(line.credit),
-      memo: clipNullable(line.memo, 240),
-      contactId: line.contact_id || null,
-      currency: line.currency ? sanitizeCurrency(line.currency) : null,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  });
-
-  try {
-    await wb.commit();
-  } catch (error) {
-    // Clean up orphaned draft header if line creation failed
-    try {
-      await deleteDoc(doc(db, "entities", entityId, "journal_entries", entryId));
-    } catch {
-      // ignore cleanup error
-    }
-    handleFirestoreError(error, OperationType.WRITE, `entities/${entityId}/journal_entry_lines`);
-  }
-
-  // Step 3: Post immediately if requested
-  if (input.postImmediately) {
-    try {
-      await updateDoc(doc(db, "entities", entityId, "journal_entries", entryId), {
-        status: "posted",
-        totalDebit,
-        totalCredit,
-        updatedAt: serverTimestamp(),
+  input: Posting,
+) {
+  const id = newDocId("jrn");
+  return runTransaction(db, async (t) => {
+    if (input.origin === "opening") {
+      const key = controlRef(entityId, "opening_" + input.entryDate);
+      const existing = await t.get(key);
+      if (existing.exists()) {
+        const original = await t.get(
+          doc(db, "entities", entityId, "journal_entries", existing.get("data.entry")),
+        );
+        if (original.get("status") !== "reversed") throw Error("Abertura já registrada nesta data");
+      }
+      writeControl(t, entityId, ownerId, {
+        id: key.id,
+        name: "Abertura",
+        kind: "opening",
+        date: input.entryDate,
+        amount: 0,
+        data: { entry: id },
       });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, entryPath);
     }
-  }
-
-  return entryId;
+    return writeEntry(t, entityId, ownerId, input, id);
+  });
 }
-
 export async function updateDraftJournalEntry(
   entityId: string,
   ownerId: string,
@@ -842,6 +836,8 @@ export async function updateDraftJournalEntry(
       lineNo: idx + 1,
       accountId: line.account_id,
       debit: roundMoney(line.debit),
+      debitCents: cents(line.debit),
+      creditCents: cents(line.credit),
       credit: roundMoney(line.credit),
       memo: clipNullable(line.memo, 240),
       contactId: line.contact_id || null,
@@ -851,25 +847,15 @@ export async function updateDraftJournalEntry(
     });
   });
 
-  try {
-    await wb.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `entities/${entityId}/journal_entry_lines`);
-  }
-
-  const entryPath = `entities/${entityId}/journal_entries/${entryId}`;
-  try {
-    await updateDoc(doc(db, "entities", entityId, "journal_entries", entryId), {
-      entryDate: input.entryDate,
-      description: clip(input.description, 300) || "Lançamento contábil",
-      status: input.postNow ? "posted" : "draft",
-      totalDebit,
-      totalCredit,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, entryPath);
-  }
+  wb.update(doc(db, "entities", entityId, "journal_entries", entryId), {
+    entryDate: input.entryDate,
+    description: clip(input.description, 300) || "Lançamento contábil",
+    status: input.postNow ? "posted" : "draft",
+    totalDebit,
+    totalCredit,
+    updatedAt: serverTimestamp(),
+  });
+  await wb.commit();
 }
 
 export async function postDraftJournalEntry(
@@ -910,94 +896,96 @@ export async function deleteDraftJournalEntry(
   lines: readonly JournalEntryLineRecord[],
 ): Promise<void> {
   const linked = lines.filter((l) => l.entry_id === entryId);
-  if (linked.length > 0) {
-    const wb = writeBatch(db);
-    for (const l of linked) {
-      wb.delete(doc(db, "entities", entityId, "journal_entry_lines", l.id));
-    }
-    try {
-      await wb.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `entities/${entityId}/journal_entry_lines`);
-    }
-  }
-  const path = `entities/${entityId}/journal_entries/${entryId}`;
-  try {
-    await deleteDoc(doc(db, "entities", entityId, "journal_entries", entryId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  const wb = writeBatch(db);
+  for (const l of linked) wb.delete(doc(db, "entities", entityId, "journal_entry_lines", l.id));
+  wb.delete(doc(db, "entities", entityId, "journal_entries", entryId));
+  await wb.commit();
 }
 
 export async function reversePostedJournalEntry(
   entityId: string,
   ownerId: string,
   entry: JournalEntryRecord,
-  originalLines: readonly JournalEntryLineRecord[],
+  allLines: readonly JournalEntryLineRecord[],
   accountsById: Map<string, ChartAccountLike>,
-  linkedFinancialTxns: readonly FinancialTransactionRecord[],
-): Promise<string> {
-  const reversalLines = buildReversalLines(
-    originalLines.map((l) => ({
-      account_id: l.account_id,
-      debit: l.debit,
-      credit: l.credit,
-      memo: l.memo,
-      contact_id: l.contact_id,
-      currency: l.currency,
-    })),
-  );
-
-  const reversalId = await createJournalEntryWithLines(entityId, ownerId, {
-    entryDate: entry.entry_date,
-    description: `Estorno: ${entry.description}`.slice(0, 300),
-    origin: "reversal",
-    lines: reversalLines,
-    accountsById,
-    postImmediately: true,
-    idempotencyKey: `rev_${entry.id}`,
-    reversalOf: entry.id,
-    financialTransactionId: entry.financial_transaction_id,
-  });
-
-  const origPath = `entities/${entityId}/journal_entries/${entry.id}`;
-  try {
-    await updateDoc(doc(db, "entities", entityId, "journal_entries", entry.id), {
-      status: "reversed",
-      reversedBy: reversalId,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, origPath);
-  }
-
-  // Reopen any linked financial transactions so they can be reclassified/reposted
-  const toReopen = linkedFinancialTxns.filter((t) => t.journal_entry_id === entry.id);
-  if (toReopen.length > 0) {
-    const wb = writeBatch(db);
-    for (const t of toReopen) {
-      wb.update(doc(db, "entities", entityId, "financial_transactions", t.id), {
+  financial: readonly FinancialTransactionRecord[],
+  entries: readonly JournalEntryRecord[],
+  date: string,
+) {
+  const group = entry.idempotency_key?.startsWith("pair_")
+    ? entries.filter((e) => e.idempotency_key === entry.idempotency_key)
+    : [entry];
+  if (
+    entry.origin === "reversal" ||
+    group.some((e) => date < e.entry_date) ||
+    (entry.idempotency_key?.startsWith("pair_") && group.length !== 2)
+  )
+    throw Error("Confira o grupo e a data. Estorne a partir da última partida do grupo.");
+  const linked = financial.filter((f) => group.some((e) => e.id === f.journal_entry_id));
+  if (entry.financial_transaction_id && !linked.length)
+    throw Error("Recarregue as movimentações vinculadas");
+  return runTransaction(db, async (t) => {
+    const docs = await Promise.all(
+      group.map((e) => t.get(doc(db, "entities", entityId, "journal_entries", e.id))),
+    );
+    const locks = await Promise.all(
+      allLines
+        .filter((l) => group.some((e) => e.id === l.entry_id))
+        .map((l) => t.get(controlRef(entityId, "lock_" + l.id))),
+    );
+    if (locks.some((r) => r.get("data.match")))
+      throw Error("Desconcilie as partidas antes do estorno.");
+    const sources = await Promise.all(
+      linked.map((f) => t.get(doc(db, "entities", entityId, "financial_transactions", f.id))),
+    );
+    sources.forEach((r, i) => {
+      if (
+        r.get("journalEntryId") !== linked[i]!.journal_entry_id ||
+        r.get("reconciliationStatus") === "reconciled"
+      )
+        throw Error("Desconcilie ou atualize a movimentação antes do estorno");
+      t.update(r.ref, {
         accountingStatus: "pending",
         journalEntryId: null,
         isTransfer: false,
         transferPairTxnId: null,
         updatedAt: serverTimestamp(),
       });
-    }
-    try {
-      await wb.commit();
-    } catch (error) {
-      handleFirestoreError(
-        error,
-        OperationType.UPDATE,
-        `entities/${entityId}/financial_transactions`,
-      );
-    }
-  }
-
-  return reversalId;
+    });
+    return group.map((e, i) => {
+      const original = docs[i]!;
+      if (original.get("status") !== "posted") throw Error("Lançamento já estornado ou pendente");
+      const lines = buildReversalLines(allLines.filter((l) => l.entry_id === e.id));
+      if (lines.reduce((a, l) => a + cents(l.credit), 0) !== cents(e.total_debit))
+        throw Error("Partidas incompletas");
+      const id = writeEntry(t, entityId, ownerId, {
+        entryDate: date,
+        description: "Estorno de " + e.description,
+        origin: "reversal",
+        lines,
+        accountsById,
+        postImmediately: true,
+        idempotencyKey: "rev_" + e.id,
+        reversalOf: e.id,
+        financialTransactionId: e.financial_transaction_id,
+      });
+      t.update(original.ref, { status: "reversed", reversedBy: id, updatedAt: serverTimestamp() });
+      return id;
+    })[0]!;
+  });
 }
 
+async function lockSource(t: Transaction, entity: string, f: FinancialTransactionRecord) {
+  const snap = await t.get(doc(db, "entities", entity, "financial_transactions", f.id));
+  if (
+    snap.get("accountingStatus") !== "pending" ||
+    snap.get("journalEntryId") ||
+    tsToIso(snap.get("updatedAt")) !== f.updated_at ||
+    snap.get("classificationStatus") === "ignored"
+  )
+    throw Error("Movimento alterado ou já contabilizado. Atualize a tela.");
+  return snap.ref;
+}
 export async function postFinancialTransactionToLedger(
   entityId: string,
   ownerId: string,
@@ -1018,33 +1006,38 @@ export async function postFinancialTransactionToLedger(
     splits: txnSplits,
   });
 
-  const entryId = await createJournalEntryWithLines(entityId, ownerId, {
-    entryDate: params.txn.competence_date || params.txn.txn_date,
-    description: params.txn.reference
-      ? `${params.txn.description} — ${params.txn.reference}`.slice(0, 300)
-      : params.txn.description,
-    origin: "financial",
-    lines: built.lines,
-    accountsById: params.accountsById,
-    postImmediately: true,
-    idempotencyKey: `fin_${params.txn.id}`,
-    financialTransactionId: params.txn.id,
+  const f = params.txn;
+  return runTransaction(db, async (t) => {
+    const ref = await lockSource(t, entityId, f);
+    const settings = await t.get(controlRef(entityId, "policy"));
+    const plan = schedule(
+      built.lines,
+      f.txn_date,
+      f.competence_date || f.txn_date,
+      f.has_splits ? txnSplits.map((s) => s.category_id) : [f.category_id ?? ""],
+      settings.get("data") ?? {},
+    );
+    const key = plan.length === 2 ? newDocId("pair") : "fin_" + f.id;
+    const entries = plan.map((p, i) =>
+      writeEntry(t, entityId, ownerId, {
+        entryDate: p.date,
+        description:
+          (plan.length === 2 ? (i ? "Liquidação • " : "Competência • ") : "") +
+          f.description +
+          (f.reference ? " — " + f.reference : ""),
+        origin: "financial",
+        lines: p.lines,
+        accountsById: params.accountsById,
+        postImmediately: true,
+        idempotencyKey: key,
+        financialTransactionId: f.id,
+      }),
+    );
+    const id = entries.at(-1)!;
+    t.update(ref, { accountingStatus: "posted", journalEntryId: id, updatedAt: serverTimestamp() });
+    return id;
   });
-
-  const txnPath = `entities/${entityId}/financial_transactions/${params.txn.id}`;
-  try {
-    await updateDoc(doc(db, "entities", entityId, "financial_transactions", params.txn.id), {
-      accountingStatus: "posted",
-      journalEntryId: entryId,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, txnPath);
-  }
-
-  return entryId;
 }
-
 export async function confirmTransferPairToLedger(
   entityId: string,
   ownerId: string,
@@ -1057,44 +1050,51 @@ export async function confirmTransferPairToLedger(
   },
 ): Promise<string> {
   const built = buildTransferJournalLines(params);
-  const entryId = await createJournalEntryWithLines(entityId, ownerId, {
-    entryDate: params.outgoing.txn_date,
-    description: built.description,
-    origin: "transfer",
-    lines: built.lines,
-    accountsById: params.accountsById,
-    postImmediately: true,
-    idempotencyKey: `trf_${params.outgoing.id}_${params.incoming.id}`.slice(0, 128),
-    financialTransactionId: params.outgoing.id,
-  });
 
-  const wb = writeBatch(db);
-  wb.update(doc(db, "entities", entityId, "financial_transactions", params.outgoing.id), {
-    classificationStatus: "classified",
-    accountingStatus: "posted",
-    isTransfer: true,
-    transferPairTxnId: params.incoming.id,
-    journalEntryId: entryId,
-    updatedAt: serverTimestamp(),
-  });
-  wb.update(doc(db, "entities", entityId, "financial_transactions", params.incoming.id), {
-    classificationStatus: "classified",
-    accountingStatus: "posted",
-    isTransfer: true,
-    transferPairTxnId: params.outgoing.id,
-    journalEntryId: entryId,
-    updatedAt: serverTimestamp(),
-  });
-
-  try {
-    await wb.commit();
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.UPDATE,
-      `entities/${entityId}/financial_transactions`,
+  return runTransaction(db, async (t) => {
+    const { outgoing: a, incoming: b } = params;
+    const refs = await Promise.all([lockSource(t, entityId, a), lockSource(t, entityId, b)]);
+    if (
+      a.amount >= 0 ||
+      b.amount <= 0 ||
+      a.currency !== b.currency ||
+      a.id === b.id ||
+      params.incomingBank.ledger_account_id === params.outgoingBank.ledger_account_id
+    )
+      throw Error("Confira as contas, sinais e moedas da transferência.");
+    const split = a.txn_date !== b.txn_date;
+    const transit = split
+      ? (await t.get(controlRef(entityId, "policy"))).get("data.transit")
+      : null;
+    if (split && (!transit || built.lines.some((l) => l.account_id === transit)))
+      throw Error("Configure a conta de trânsito para transferências entre datas diferentes.");
+    const key = split ? newDocId("pair") : "trf_" + a.id + "_" + b.id;
+    const post = (entryDate: string, lines: DraftJournalLine[]) =>
+      writeEntry(t, entityId, ownerId, {
+        entryDate,
+        description: built.description,
+        origin: "transfer",
+        lines,
+        accountsById: params.accountsById,
+        postImmediately: true,
+        idempotencyKey: key,
+        financialTransactionId: a.id,
+      });
+    const id = post(
+      a.txn_date,
+      split ? [{ ...built.lines[0]!, account_id: transit }, built.lines[1]!] : built.lines,
     );
-  }
-
-  return entryId;
+    if (split) post(b.txn_date, [built.lines[0]!, { ...built.lines[1]!, account_id: transit }]);
+    refs.forEach((ref, i) =>
+      t.update(ref, {
+        classificationStatus: "classified",
+        accountingStatus: "posted",
+        isTransfer: true,
+        transferPairTxnId: i ? a.id : b.id,
+        journalEntryId: id,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    return id;
+  });
 }

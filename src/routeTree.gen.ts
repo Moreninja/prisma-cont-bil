@@ -10,33 +10,441 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AppRouteImport } from './routes/_app'
+import { Route as AppBackupRouteImport } from './routes/_app/backup'
+import { Route as AppBalanceteRouteImport } from './routes/_app/balancete'
+import { Route as AppBalancoRouteImport } from './routes/_app/balanco'
+import { Route as AppCartoesRouteImport } from './routes/_app/cartoes'
+import { Route as AppCategoriasRouteImport } from './routes/_app/categorias'
+import { Route as AppCentrosRouteImport } from './routes/_app/centros'
+import { Route as AppClassificarRouteImport } from './routes/_app/classificar'
+import { Route as AppConciliacaoRouteImport } from './routes/_app/conciliacao'
+import { Route as AppConfiguracoesRouteImport } from './routes/_app/configuracoes'
+import { Route as AppContasBancariasRouteImport } from './routes/_app/contas-bancarias'
+import { Route as AppContatosRouteImport } from './routes/_app/contatos'
+import { Route as AppDashboardRouteImport } from './routes/_app/dashboard'
+import { Route as AppDfcRouteImport } from './routes/_app/dfc'
+import { Route as AppDiarioRouteImport } from './routes/_app/diario'
+import { Route as AppDreRouteImport } from './routes/_app/dre'
+import { Route as AppEvolucaoRouteImport } from './routes/_app/evolucao'
+import { Route as AppExtratosRouteImport } from './routes/_app/extratos'
+import { Route as AppFluxoRouteImport } from './routes/_app/fluxo'
+import { Route as AppHistoricoRouteImport } from './routes/_app/historico'
+import { Route as AppImportacoesRouteImport } from './routes/_app/importacoes'
+import { Route as AppLancamentosRouteImport } from './routes/_app/lancamentos'
+import { Route as AppMovimentacoesRouteImport } from './routes/_app/movimentacoes'
+import { Route as AppOrcamentoRouteImport } from './routes/_app/orcamento'
+import { Route as AppPagarRouteImport } from './routes/_app/pagar'
+import { Route as AppPatrimonialRouteImport } from './routes/_app/patrimonial'
+import { Route as AppPendenciasRouteImport } from './routes/_app/pendencias'
+import { Route as AppPeriodosRouteImport } from './routes/_app/periodos'
+import { Route as AppPlanoDeContasRouteImport } from './routes/_app/plano-de-contas'
+import { Route as AppRazaoRouteImport } from './routes/_app/razao'
+import { Route as AppReceberRouteImport } from './routes/_app/receber'
+import { Route as AppRegrasClassificacaoRouteImport } from './routes/_app/regras-classificacao'
+import { Route as AppResultadoRouteImport } from './routes/_app/resultado'
+import { Route as AppSaldosAberturaRouteImport } from './routes/_app/saldos-abertura'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AppRoute = AppRouteImport.update({
+  id: '/_app',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppBackupRoute = AppBackupRouteImport.update({
+  id: '/backup',
+  path: '/backup',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppBalanceteRoute = AppBalanceteRouteImport.update({
+  id: '/balancete',
+  path: '/balancete',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppBalancoRoute = AppBalancoRouteImport.update({
+  id: '/balanco',
+  path: '/balanco',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppCartoesRoute = AppCartoesRouteImport.update({
+  id: '/cartoes',
+  path: '/cartoes',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppCategoriasRoute = AppCategoriasRouteImport.update({
+  id: '/categorias',
+  path: '/categorias',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppCentrosRoute = AppCentrosRouteImport.update({
+  id: '/centros',
+  path: '/centros',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppClassificarRoute = AppClassificarRouteImport.update({
+  id: '/classificar',
+  path: '/classificar',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppConciliacaoRoute = AppConciliacaoRouteImport.update({
+  id: '/conciliacao',
+  path: '/conciliacao',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppConfiguracoesRoute = AppConfiguracoesRouteImport.update({
+  id: '/configuracoes',
+  path: '/configuracoes',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppContasBancariasRoute = AppContasBancariasRouteImport.update({
+  id: '/contas-bancarias',
+  path: '/contas-bancarias',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppContatosRoute = AppContatosRouteImport.update({
+  id: '/contatos',
+  path: '/contatos',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppDashboardRoute = AppDashboardRouteImport.update({
+  id: '/dashboard',
+  path: '/dashboard',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppDfcRoute = AppDfcRouteImport.update({
+  id: '/dfc',
+  path: '/dfc',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppDiarioRoute = AppDiarioRouteImport.update({
+  id: '/diario',
+  path: '/diario',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppDreRoute = AppDreRouteImport.update({
+  id: '/dre',
+  path: '/dre',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppEvolucaoRoute = AppEvolucaoRouteImport.update({
+  id: '/evolucao',
+  path: '/evolucao',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppExtratosRoute = AppExtratosRouteImport.update({
+  id: '/extratos',
+  path: '/extratos',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppFluxoRoute = AppFluxoRouteImport.update({
+  id: '/fluxo',
+  path: '/fluxo',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppHistoricoRoute = AppHistoricoRouteImport.update({
+  id: '/historico',
+  path: '/historico',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppImportacoesRoute = AppImportacoesRouteImport.update({
+  id: '/importacoes',
+  path: '/importacoes',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppLancamentosRoute = AppLancamentosRouteImport.update({
+  id: '/lancamentos',
+  path: '/lancamentos',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppMovimentacoesRoute = AppMovimentacoesRouteImport.update({
+  id: '/movimentacoes',
+  path: '/movimentacoes',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppOrcamentoRoute = AppOrcamentoRouteImport.update({
+  id: '/orcamento',
+  path: '/orcamento',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppPagarRoute = AppPagarRouteImport.update({
+  id: '/pagar',
+  path: '/pagar',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppPatrimonialRoute = AppPatrimonialRouteImport.update({
+  id: '/patrimonial',
+  path: '/patrimonial',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppPendenciasRoute = AppPendenciasRouteImport.update({
+  id: '/pendencias',
+  path: '/pendencias',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppPeriodosRoute = AppPeriodosRouteImport.update({
+  id: '/periodos',
+  path: '/periodos',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppPlanoDeContasRoute = AppPlanoDeContasRouteImport.update({
+  id: '/plano-de-contas',
+  path: '/plano-de-contas',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppRazaoRoute = AppRazaoRouteImport.update({
+  id: '/razao',
+  path: '/razao',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppReceberRoute = AppReceberRouteImport.update({
+  id: '/receber',
+  path: '/receber',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppRegrasClassificacaoRoute = AppRegrasClassificacaoRouteImport.update({
+  id: '/regras-classificacao',
+  path: '/regras-classificacao',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppResultadoRoute = AppResultadoRouteImport.update({
+  id: '/resultado',
+  path: '/resultado',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppSaldosAberturaRoute = AppSaldosAberturaRouteImport.update({
+  id: '/saldos-abertura',
+  path: '/saldos-abertura',
+  getParentRoute: () => AppRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/backup': typeof AppBackupRoute
+  '/balancete': typeof AppBalanceteRoute
+  '/balanco': typeof AppBalancoRoute
+  '/cartoes': typeof AppCartoesRoute
+  '/categorias': typeof AppCategoriasRoute
+  '/centros': typeof AppCentrosRoute
+  '/classificar': typeof AppClassificarRoute
+  '/conciliacao': typeof AppConciliacaoRoute
+  '/configuracoes': typeof AppConfiguracoesRoute
+  '/contas-bancarias': typeof AppContasBancariasRoute
+  '/contatos': typeof AppContatosRoute
+  '/dashboard': typeof AppDashboardRoute
+  '/dfc': typeof AppDfcRoute
+  '/diario': typeof AppDiarioRoute
+  '/dre': typeof AppDreRoute
+  '/evolucao': typeof AppEvolucaoRoute
+  '/extratos': typeof AppExtratosRoute
+  '/fluxo': typeof AppFluxoRoute
+  '/historico': typeof AppHistoricoRoute
+  '/importacoes': typeof AppImportacoesRoute
+  '/lancamentos': typeof AppLancamentosRoute
+  '/movimentacoes': typeof AppMovimentacoesRoute
+  '/orcamento': typeof AppOrcamentoRoute
+  '/pagar': typeof AppPagarRoute
+  '/patrimonial': typeof AppPatrimonialRoute
+  '/pendencias': typeof AppPendenciasRoute
+  '/periodos': typeof AppPeriodosRoute
+  '/plano-de-contas': typeof AppPlanoDeContasRoute
+  '/razao': typeof AppRazaoRoute
+  '/receber': typeof AppReceberRoute
+  '/regras-classificacao': typeof AppRegrasClassificacaoRoute
+  '/resultado': typeof AppResultadoRoute
+  '/saldos-abertura': typeof AppSaldosAberturaRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/backup': typeof AppBackupRoute
+  '/balancete': typeof AppBalanceteRoute
+  '/balanco': typeof AppBalancoRoute
+  '/cartoes': typeof AppCartoesRoute
+  '/categorias': typeof AppCategoriasRoute
+  '/centros': typeof AppCentrosRoute
+  '/classificar': typeof AppClassificarRoute
+  '/conciliacao': typeof AppConciliacaoRoute
+  '/configuracoes': typeof AppConfiguracoesRoute
+  '/contas-bancarias': typeof AppContasBancariasRoute
+  '/contatos': typeof AppContatosRoute
+  '/dashboard': typeof AppDashboardRoute
+  '/dfc': typeof AppDfcRoute
+  '/diario': typeof AppDiarioRoute
+  '/dre': typeof AppDreRoute
+  '/evolucao': typeof AppEvolucaoRoute
+  '/extratos': typeof AppExtratosRoute
+  '/fluxo': typeof AppFluxoRoute
+  '/historico': typeof AppHistoricoRoute
+  '/importacoes': typeof AppImportacoesRoute
+  '/lancamentos': typeof AppLancamentosRoute
+  '/movimentacoes': typeof AppMovimentacoesRoute
+  '/orcamento': typeof AppOrcamentoRoute
+  '/pagar': typeof AppPagarRoute
+  '/patrimonial': typeof AppPatrimonialRoute
+  '/pendencias': typeof AppPendenciasRoute
+  '/periodos': typeof AppPeriodosRoute
+  '/plano-de-contas': typeof AppPlanoDeContasRoute
+  '/razao': typeof AppRazaoRoute
+  '/receber': typeof AppReceberRoute
+  '/regras-classificacao': typeof AppRegrasClassificacaoRoute
+  '/resultado': typeof AppResultadoRoute
+  '/saldos-abertura': typeof AppSaldosAberturaRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/_app': typeof AppRouteWithChildren
+  '/_app/backup': typeof AppBackupRoute
+  '/_app/balancete': typeof AppBalanceteRoute
+  '/_app/balanco': typeof AppBalancoRoute
+  '/_app/cartoes': typeof AppCartoesRoute
+  '/_app/categorias': typeof AppCategoriasRoute
+  '/_app/centros': typeof AppCentrosRoute
+  '/_app/classificar': typeof AppClassificarRoute
+  '/_app/conciliacao': typeof AppConciliacaoRoute
+  '/_app/configuracoes': typeof AppConfiguracoesRoute
+  '/_app/contas-bancarias': typeof AppContasBancariasRoute
+  '/_app/contatos': typeof AppContatosRoute
+  '/_app/dashboard': typeof AppDashboardRoute
+  '/_app/dfc': typeof AppDfcRoute
+  '/_app/diario': typeof AppDiarioRoute
+  '/_app/dre': typeof AppDreRoute
+  '/_app/evolucao': typeof AppEvolucaoRoute
+  '/_app/extratos': typeof AppExtratosRoute
+  '/_app/fluxo': typeof AppFluxoRoute
+  '/_app/historico': typeof AppHistoricoRoute
+  '/_app/importacoes': typeof AppImportacoesRoute
+  '/_app/lancamentos': typeof AppLancamentosRoute
+  '/_app/movimentacoes': typeof AppMovimentacoesRoute
+  '/_app/orcamento': typeof AppOrcamentoRoute
+  '/_app/pagar': typeof AppPagarRoute
+  '/_app/patrimonial': typeof AppPatrimonialRoute
+  '/_app/pendencias': typeof AppPendenciasRoute
+  '/_app/periodos': typeof AppPeriodosRoute
+  '/_app/plano-de-contas': typeof AppPlanoDeContasRoute
+  '/_app/razao': typeof AppRazaoRoute
+  '/_app/receber': typeof AppReceberRoute
+  '/_app/regras-classificacao': typeof AppRegrasClassificacaoRoute
+  '/_app/resultado': typeof AppResultadoRoute
+  '/_app/saldos-abertura': typeof AppSaldosAberturaRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/'
+  fullPaths:
+    | '/'
+    | '/backup'
+    | '/balancete'
+    | '/balanco'
+    | '/cartoes'
+    | '/categorias'
+    | '/centros'
+    | '/classificar'
+    | '/conciliacao'
+    | '/configuracoes'
+    | '/contas-bancarias'
+    | '/contatos'
+    | '/dashboard'
+    | '/dfc'
+    | '/diario'
+    | '/dre'
+    | '/evolucao'
+    | '/extratos'
+    | '/fluxo'
+    | '/historico'
+    | '/importacoes'
+    | '/lancamentos'
+    | '/movimentacoes'
+    | '/orcamento'
+    | '/pagar'
+    | '/patrimonial'
+    | '/pendencias'
+    | '/periodos'
+    | '/plano-de-contas'
+    | '/razao'
+    | '/receber'
+    | '/regras-classificacao'
+    | '/resultado'
+    | '/saldos-abertura'
   fileRoutesByTo: FileRoutesByTo
-  to: '/'
-  id: '__root__' | '/'
+  to:
+    | '/'
+    | '/backup'
+    | '/balancete'
+    | '/balanco'
+    | '/cartoes'
+    | '/categorias'
+    | '/centros'
+    | '/classificar'
+    | '/conciliacao'
+    | '/configuracoes'
+    | '/contas-bancarias'
+    | '/contatos'
+    | '/dashboard'
+    | '/dfc'
+    | '/diario'
+    | '/dre'
+    | '/evolucao'
+    | '/extratos'
+    | '/fluxo'
+    | '/historico'
+    | '/importacoes'
+    | '/lancamentos'
+    | '/movimentacoes'
+    | '/orcamento'
+    | '/pagar'
+    | '/patrimonial'
+    | '/pendencias'
+    | '/periodos'
+    | '/plano-de-contas'
+    | '/razao'
+    | '/receber'
+    | '/regras-classificacao'
+    | '/resultado'
+    | '/saldos-abertura'
+  id:
+    | '__root__'
+    | '/'
+    | '/_app'
+    | '/_app/backup'
+    | '/_app/balancete'
+    | '/_app/balanco'
+    | '/_app/cartoes'
+    | '/_app/categorias'
+    | '/_app/centros'
+    | '/_app/classificar'
+    | '/_app/conciliacao'
+    | '/_app/configuracoes'
+    | '/_app/contas-bancarias'
+    | '/_app/contatos'
+    | '/_app/dashboard'
+    | '/_app/dfc'
+    | '/_app/diario'
+    | '/_app/dre'
+    | '/_app/evolucao'
+    | '/_app/extratos'
+    | '/_app/fluxo'
+    | '/_app/historico'
+    | '/_app/importacoes'
+    | '/_app/lancamentos'
+    | '/_app/movimentacoes'
+    | '/_app/orcamento'
+    | '/_app/pagar'
+    | '/_app/patrimonial'
+    | '/_app/pendencias'
+    | '/_app/periodos'
+    | '/_app/plano-de-contas'
+    | '/_app/razao'
+    | '/_app/receber'
+    | '/_app/regras-classificacao'
+    | '/_app/resultado'
+    | '/_app/saldos-abertura'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AppRoute: typeof AppRouteWithChildren
 }
 
 declare module '@tanstack/react-router' {
@@ -48,11 +456,324 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/_app': {
+      id: '/_app'
+      path: ''
+      fullPath: '/'
+      preLoaderRoute: typeof AppRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_app/backup': {
+      id: '/_app/backup'
+      path: '/backup'
+      fullPath: '/backup'
+      preLoaderRoute: typeof AppBackupRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/balancete': {
+      id: '/_app/balancete'
+      path: '/balancete'
+      fullPath: '/balancete'
+      preLoaderRoute: typeof AppBalanceteRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/balanco': {
+      id: '/_app/balanco'
+      path: '/balanco'
+      fullPath: '/balanco'
+      preLoaderRoute: typeof AppBalancoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/cartoes': {
+      id: '/_app/cartoes'
+      path: '/cartoes'
+      fullPath: '/cartoes'
+      preLoaderRoute: typeof AppCartoesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/categorias': {
+      id: '/_app/categorias'
+      path: '/categorias'
+      fullPath: '/categorias'
+      preLoaderRoute: typeof AppCategoriasRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/centros': {
+      id: '/_app/centros'
+      path: '/centros'
+      fullPath: '/centros'
+      preLoaderRoute: typeof AppCentrosRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/classificar': {
+      id: '/_app/classificar'
+      path: '/classificar'
+      fullPath: '/classificar'
+      preLoaderRoute: typeof AppClassificarRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/conciliacao': {
+      id: '/_app/conciliacao'
+      path: '/conciliacao'
+      fullPath: '/conciliacao'
+      preLoaderRoute: typeof AppConciliacaoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/configuracoes': {
+      id: '/_app/configuracoes'
+      path: '/configuracoes'
+      fullPath: '/configuracoes'
+      preLoaderRoute: typeof AppConfiguracoesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/contas-bancarias': {
+      id: '/_app/contas-bancarias'
+      path: '/contas-bancarias'
+      fullPath: '/contas-bancarias'
+      preLoaderRoute: typeof AppContasBancariasRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/contatos': {
+      id: '/_app/contatos'
+      path: '/contatos'
+      fullPath: '/contatos'
+      preLoaderRoute: typeof AppContatosRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/dashboard': {
+      id: '/_app/dashboard'
+      path: '/dashboard'
+      fullPath: '/dashboard'
+      preLoaderRoute: typeof AppDashboardRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/dfc': {
+      id: '/_app/dfc'
+      path: '/dfc'
+      fullPath: '/dfc'
+      preLoaderRoute: typeof AppDfcRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/diario': {
+      id: '/_app/diario'
+      path: '/diario'
+      fullPath: '/diario'
+      preLoaderRoute: typeof AppDiarioRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/dre': {
+      id: '/_app/dre'
+      path: '/dre'
+      fullPath: '/dre'
+      preLoaderRoute: typeof AppDreRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/evolucao': {
+      id: '/_app/evolucao'
+      path: '/evolucao'
+      fullPath: '/evolucao'
+      preLoaderRoute: typeof AppEvolucaoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/extratos': {
+      id: '/_app/extratos'
+      path: '/extratos'
+      fullPath: '/extratos'
+      preLoaderRoute: typeof AppExtratosRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/fluxo': {
+      id: '/_app/fluxo'
+      path: '/fluxo'
+      fullPath: '/fluxo'
+      preLoaderRoute: typeof AppFluxoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/historico': {
+      id: '/_app/historico'
+      path: '/historico'
+      fullPath: '/historico'
+      preLoaderRoute: typeof AppHistoricoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/importacoes': {
+      id: '/_app/importacoes'
+      path: '/importacoes'
+      fullPath: '/importacoes'
+      preLoaderRoute: typeof AppImportacoesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/lancamentos': {
+      id: '/_app/lancamentos'
+      path: '/lancamentos'
+      fullPath: '/lancamentos'
+      preLoaderRoute: typeof AppLancamentosRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/movimentacoes': {
+      id: '/_app/movimentacoes'
+      path: '/movimentacoes'
+      fullPath: '/movimentacoes'
+      preLoaderRoute: typeof AppMovimentacoesRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/orcamento': {
+      id: '/_app/orcamento'
+      path: '/orcamento'
+      fullPath: '/orcamento'
+      preLoaderRoute: typeof AppOrcamentoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/pagar': {
+      id: '/_app/pagar'
+      path: '/pagar'
+      fullPath: '/pagar'
+      preLoaderRoute: typeof AppPagarRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/patrimonial': {
+      id: '/_app/patrimonial'
+      path: '/patrimonial'
+      fullPath: '/patrimonial'
+      preLoaderRoute: typeof AppPatrimonialRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/pendencias': {
+      id: '/_app/pendencias'
+      path: '/pendencias'
+      fullPath: '/pendencias'
+      preLoaderRoute: typeof AppPendenciasRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/periodos': {
+      id: '/_app/periodos'
+      path: '/periodos'
+      fullPath: '/periodos'
+      preLoaderRoute: typeof AppPeriodosRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/plano-de-contas': {
+      id: '/_app/plano-de-contas'
+      path: '/plano-de-contas'
+      fullPath: '/plano-de-contas'
+      preLoaderRoute: typeof AppPlanoDeContasRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/razao': {
+      id: '/_app/razao'
+      path: '/razao'
+      fullPath: '/razao'
+      preLoaderRoute: typeof AppRazaoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/receber': {
+      id: '/_app/receber'
+      path: '/receber'
+      fullPath: '/receber'
+      preLoaderRoute: typeof AppReceberRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/regras-classificacao': {
+      id: '/_app/regras-classificacao'
+      path: '/regras-classificacao'
+      fullPath: '/regras-classificacao'
+      preLoaderRoute: typeof AppRegrasClassificacaoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/resultado': {
+      id: '/_app/resultado'
+      path: '/resultado'
+      fullPath: '/resultado'
+      preLoaderRoute: typeof AppResultadoRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/saldos-abertura': {
+      id: '/_app/saldos-abertura'
+      path: '/saldos-abertura'
+      fullPath: '/saldos-abertura'
+      preLoaderRoute: typeof AppSaldosAberturaRouteImport
+      parentRoute: typeof AppRoute
+    }
   }
 }
 
+interface AppRouteChildren {
+  AppBackupRoute: typeof AppBackupRoute
+  AppBalanceteRoute: typeof AppBalanceteRoute
+  AppBalancoRoute: typeof AppBalancoRoute
+  AppCartoesRoute: typeof AppCartoesRoute
+  AppCategoriasRoute: typeof AppCategoriasRoute
+  AppCentrosRoute: typeof AppCentrosRoute
+  AppClassificarRoute: typeof AppClassificarRoute
+  AppConciliacaoRoute: typeof AppConciliacaoRoute
+  AppConfiguracoesRoute: typeof AppConfiguracoesRoute
+  AppContasBancariasRoute: typeof AppContasBancariasRoute
+  AppContatosRoute: typeof AppContatosRoute
+  AppDashboardRoute: typeof AppDashboardRoute
+  AppDfcRoute: typeof AppDfcRoute
+  AppDiarioRoute: typeof AppDiarioRoute
+  AppDreRoute: typeof AppDreRoute
+  AppEvolucaoRoute: typeof AppEvolucaoRoute
+  AppExtratosRoute: typeof AppExtratosRoute
+  AppFluxoRoute: typeof AppFluxoRoute
+  AppHistoricoRoute: typeof AppHistoricoRoute
+  AppImportacoesRoute: typeof AppImportacoesRoute
+  AppLancamentosRoute: typeof AppLancamentosRoute
+  AppMovimentacoesRoute: typeof AppMovimentacoesRoute
+  AppOrcamentoRoute: typeof AppOrcamentoRoute
+  AppPagarRoute: typeof AppPagarRoute
+  AppPatrimonialRoute: typeof AppPatrimonialRoute
+  AppPendenciasRoute: typeof AppPendenciasRoute
+  AppPeriodosRoute: typeof AppPeriodosRoute
+  AppPlanoDeContasRoute: typeof AppPlanoDeContasRoute
+  AppRazaoRoute: typeof AppRazaoRoute
+  AppReceberRoute: typeof AppReceberRoute
+  AppRegrasClassificacaoRoute: typeof AppRegrasClassificacaoRoute
+  AppResultadoRoute: typeof AppResultadoRoute
+  AppSaldosAberturaRoute: typeof AppSaldosAberturaRoute
+}
+
+const AppRouteChildren: AppRouteChildren = {
+  AppBackupRoute: AppBackupRoute,
+  AppBalanceteRoute: AppBalanceteRoute,
+  AppBalancoRoute: AppBalancoRoute,
+  AppCartoesRoute: AppCartoesRoute,
+  AppCategoriasRoute: AppCategoriasRoute,
+  AppCentrosRoute: AppCentrosRoute,
+  AppClassificarRoute: AppClassificarRoute,
+  AppConciliacaoRoute: AppConciliacaoRoute,
+  AppConfiguracoesRoute: AppConfiguracoesRoute,
+  AppContasBancariasRoute: AppContasBancariasRoute,
+  AppContatosRoute: AppContatosRoute,
+  AppDashboardRoute: AppDashboardRoute,
+  AppDfcRoute: AppDfcRoute,
+  AppDiarioRoute: AppDiarioRoute,
+  AppDreRoute: AppDreRoute,
+  AppEvolucaoRoute: AppEvolucaoRoute,
+  AppExtratosRoute: AppExtratosRoute,
+  AppFluxoRoute: AppFluxoRoute,
+  AppHistoricoRoute: AppHistoricoRoute,
+  AppImportacoesRoute: AppImportacoesRoute,
+  AppLancamentosRoute: AppLancamentosRoute,
+  AppMovimentacoesRoute: AppMovimentacoesRoute,
+  AppOrcamentoRoute: AppOrcamentoRoute,
+  AppPagarRoute: AppPagarRoute,
+  AppPatrimonialRoute: AppPatrimonialRoute,
+  AppPendenciasRoute: AppPendenciasRoute,
+  AppPeriodosRoute: AppPeriodosRoute,
+  AppPlanoDeContasRoute: AppPlanoDeContasRoute,
+  AppRazaoRoute: AppRazaoRoute,
+  AppReceberRoute: AppReceberRoute,
+  AppRegrasClassificacaoRoute: AppRegrasClassificacaoRoute,
+  AppResultadoRoute: AppResultadoRoute,
+  AppSaldosAberturaRoute: AppSaldosAberturaRoute,
+}
+
+const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
+
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AppRoute: AppRouteWithChildren,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

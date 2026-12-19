@@ -1,3 +1,4 @@
+import { cents } from "./posting";
 import { normalizeText } from "./format";
 
 export interface RuleLike {
@@ -82,7 +83,7 @@ export interface TransferSuggestion {
 }
 
 function toCents(n: number): number {
-  return Math.round(n * 100);
+  return cents(n);
 }
 
 function fromCents(cents: number): number {

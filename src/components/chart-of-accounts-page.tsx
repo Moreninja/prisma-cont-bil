@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import { useMemo, useState, type FormEvent } from "react";
 import { useEntity } from "@/hooks/use-entity";
 import { useAccounts, keys } from "@/hooks/use-cadastros";
@@ -81,6 +82,7 @@ interface AccountRow {
 }
 
 interface FormState {
+  shortCode: string;
   id: string | null;
   code: string;
   description: string;
@@ -93,6 +95,7 @@ interface FormState {
 }
 
 const emptyForm: FormState = {
+  shortCode: "",
   id: null,
   code: "",
   description: "",
@@ -126,7 +129,10 @@ export function ChartOfAccountsPage() {
       (natureFilter === "all" || String(a.nature) === natureFilter) &&
       (typeFilter === "all" || a.account_type === typeFilter) &&
       (statusFilter === "all" || (statusFilter === "active" ? a.is_active : !a.is_active)) &&
-      (q === "" || a.code.includes(q) || a.description.toLowerCase().includes(q));
+      (q === "" ||
+        a.short_code?.includes(q) ||
+        a.code.includes(q) ||
+        a.description.toLowerCase().includes(q));
   }, [search, natureFilter, typeFilter, statusFilter]);
 
   // A node is shown when it matches or has a shown descendant.
@@ -199,6 +205,7 @@ export function ChartOfAccountsPage() {
     setForm({
       id: a.id,
       code: a.code,
+      shortCode: a.short_code ?? "",
       description: a.description,
       accountType: a.account_type,
       nature: String(a.nature),
@@ -236,6 +243,7 @@ export function ChartOfAccountsPage() {
       if (form.id) {
         await updateChartAccount(entity.id, form.id, {
           code: trimmedCode,
+          short_code: form.shortCode.trim() || null,
           description: form.description.trim(),
           account_type: form.accountType,
           currency: form.accountType === "analytic" ? form.currency.toUpperCase() : null,
@@ -244,6 +252,7 @@ export function ChartOfAccountsPage() {
       } else {
         await createChartAccount(entity.id, user.uid, {
           code: trimmedCode,
+          short_code: form.shortCode.trim() || null,
           description: form.description.trim(),
           account_type: form.accountType,
           nature: Number(form.nature),
@@ -308,7 +317,12 @@ export function ChartOfAccountsPage() {
                 className={`size-3.5 transition-transform ${isCollapsed ? "" : "rotate-90"}`}
               />
             </button>
-            <span className="w-36 shrink-0 font-mono text-xs">{a.code}</span>
+            <span className="w-36 shrink-0 font-mono text-xs">
+              {a.code} {a.short_code && "(" + a.short_code + ")"}
+            </span>
+            <Link to="/razao" search={{ account: a.id }} className="text-xs underline">
+              Razão
+            </Link>
             <span
               className={`flex-1 truncate ${a.is_active ? "" : "text-muted-foreground line-through"}`}
             >
@@ -483,6 +497,12 @@ export function ChartOfAccountsPage() {
                 />
               </div>
               <div className="grid gap-1.5">
+                <Label>Código reduzido</Label>
+                <Input
+                  value={form.shortCode}
+                  maxLength={32}
+                  onChange={(e) => setForm({ ...form, shortCode: e.target.value })}
+                />
                 <Label htmlFor="acc-desc">Descrição</Label>
                 <Input
                   id="acc-desc"
@@ -598,6 +618,7 @@ function ChartImport({ entity }: { entity: string }) {
     () => resolveChartImport(rows, issues, decisions, existingCodes),
     [rows, issues, decisions, existingCodes],
   );
+  const [updateExisting, setUpdate] = useState(false);
   const blockingLeft = resolved.pending.length > 0;
 
   const onFile = async (file: File) => {
@@ -620,6 +641,24 @@ function ChartImport({ entity }: { entity: string }) {
   const confirm = async () => {
     setBusy(true);
     try {
+      if (updateExisting) {
+        const found = await listChartAccounts(entity, user.uid);
+        const matches = found.filter((a) =>
+          rows.some(
+            (r) => r.code === a.code && r.description.trim() && r.description !== a.description,
+          ),
+        );
+        if (
+          matches.length &&
+          window.confirm("Atualizar a descrição de " + matches.length + " contas existentes?")
+        ) {
+          for (const a of matches)
+            await updateChartAccount(entity, a.id, {
+              ...a,
+              description: rows.find((r) => r.code === a.code)!.description,
+            });
+        }
+      }
       const count = await importChartAccounts(entity, user.uid, resolved.accounts);
       toast.success(`${count} contas importadas.`);
       setOpen(false);
@@ -647,6 +686,14 @@ function ChartImport({ entity }: { entity: string }) {
       </Button>
       <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-2xl">
         <DialogHeader>
+          <label>
+            <input
+              type="checkbox"
+              checked={updateExisting}
+              onChange={(e) => setUpdate(e.target.checked)}
+            />{" "}
+            Atualizar descrições existentes por código
+          </label>
           <DialogTitle>Importar plano de contas</DialogTitle>
           <DialogDescription>
             PDF, CSV, XLS ou XLSX. Nada é gravado antes da sua confirmação na revisão.
@@ -756,7 +803,7 @@ function ChartImport({ entity }: { entity: string }) {
             )}
             {skippedSummary(resolved)}
             <Button
-              disabled={blockingLeft || busy || resolved.accounts.length === 0}
+              disabled={blockingLeft || busy || (!updateExisting && resolved.accounts.length === 0)}
               onClick={() => void confirm()}
             >
               {busy

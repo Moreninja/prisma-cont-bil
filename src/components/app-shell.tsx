@@ -141,7 +141,7 @@ export function AppShell() {
       <Sidebar collapsible="offcanvas">
         <SidebarHeader className="gap-2 border-b">
           <div className="flex items-center justify-between px-2 pt-1">
-            <span className="text-sm font-semibold">Controle Financeiro</span>
+            <span className="text-sm font-semibold">Prisma Contábil</span>
             <ThemeToggle />
           </div>
           <EntityPicker />
@@ -202,7 +202,7 @@ export function AppShell() {
           <SidebarTrigger />
           <span className="text-sm font-medium text-muted-foreground">{entity.name}</span>
         </header>
-        <main className="flex-1 overflow-auto p-6">
+        <main className="min-w-0 flex-1 overflow-auto p-4 md:p-6">
           <Outlet />
         </main>
       </SidebarInset>

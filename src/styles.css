@@ -178,3 +178,82 @@
     font-feature-settings: "tnum", "cv11";
   }
 }
+
+@layer components {
+  .prisma section,
+  .prisma details {
+    @apply space-y-3 rounded-xl border bg-card p-4;
+  }
+  .prisma h2 {
+    @apply text-base font-semibold;
+  }
+  .prisma p {
+    @apply text-sm text-muted-foreground;
+  }
+  .prisma form,
+  .prisma .tools {
+    @apply flex flex-wrap items-end gap-3 print:hidden;
+  }
+  .prisma form label {
+    @apply grid gap-1 text-xs font-medium;
+  }
+  .prisma :is(button, select, input:not([type="checkbox"]), textarea) {
+    @apply max-w-full rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground;
+  }
+  .prisma select {
+    @apply max-w-72;
+  }
+  .prisma :is(button, summary, a) {
+    @apply cursor-pointer font-medium;
+  }
+  .prisma a {
+    @apply text-primary underline underline-offset-4;
+  }
+  .prisma button:hover {
+    @apply bg-accent text-accent-foreground;
+  }
+  .prisma button:disabled {
+    @apply cursor-default opacity-50;
+  }
+  .prisma button.primary,
+  .prisma form button {
+    @apply bg-primary text-primary-foreground;
+  }
+  .prisma td,
+  .prisma th {
+    @apply border-b px-3 py-2;
+  }
+  .prisma th button {
+    @apply border-none bg-transparent px-0 font-semibold;
+  }
+  .prisma th input {
+    @apply py-1;
+  }
+}
+@media print {
+  [data-sidebar],
+  header,
+  .prisma button,
+  .prisma .tools,
+  .prisma input,
+  .prisma select {
+    display: none !important;
+  }
+  .prisma table {
+    font-size: 9px;
+  }
+  .prisma td,
+  .prisma th {
+    padding: 3px;
+  }
+  .prisma th button {
+    display: inline !important;
+  }
+  .prisma th div {
+    min-width: 0 !important;
+  }
+  main {
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+}

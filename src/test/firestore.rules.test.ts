@@ -20,6 +20,7 @@ describe("Firestore security rules (Dirty Dozen invariants)", () => {
     const expectedMatches = [
       "match /user_settings/{userId}",
       "match /entities/{entityId}",
+      "match /controls/{controlId}",
       "match /chart_of_accounts/{accountId}",
       "match /bank_accounts/{bankAccountId}",
       "match /contacts/{contactId}",

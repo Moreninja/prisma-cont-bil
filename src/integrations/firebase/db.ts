@@ -1,11 +1,12 @@
+import { readAll, audit, controlRef } from "./controls";
+import { cents } from "@/lib/posting";
 import type { User } from "firebase/auth";
 import {
   collection,
   deleteDoc,
   doc,
   getDoc,
-  getDocs,
-  limit,
+  runTransaction,
   query,
   serverTimestamp,
   setDoc,
@@ -14,7 +15,7 @@ import {
   writeBatch,
   type Timestamp,
 } from "firebase/firestore";
-import { db, handleFirestoreError, OperationType } from "@/lib/firebase";
+import { auth, db, handleFirestoreError, OperationType } from "@/lib/firebase";
 import { compareCodes, expectedLevel, type AccountType } from "@/lib/accounts";
 import type { ImportAccount } from "@/lib/chart-import";
 
@@ -132,8 +133,8 @@ export async function loadUserEntities(
   const entitiesPath = "entities";
   let entities: EntityRecord[] = [];
   try {
-    const q = query(collection(db, entitiesPath), where("ownerId", "==", user.uid), limit(100));
-    const snap = await getDocs(q);
+    const q = query(collection(db, entitiesPath), where("ownerId", "==", user.uid));
+    const snap = await readAll(q);
     entities = snap.docs.map((d) => {
       const data = d.data();
       return {
@@ -224,9 +225,8 @@ export async function listChartAccounts(
     const q = query(
       collection(db, "entities", entityId, "chart_of_accounts"),
       where("ownerId", "==", ownerId),
-      limit(1000),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     const all: AccountRecord[] = snap.docs.map((d) => {
       const data = d.data();
       return {
@@ -257,6 +257,7 @@ export async function createChartAccount(
   ownerId: string,
   input: {
     code: string;
+    short_code?: string | null;
     description: string;
     account_type: AccountType;
     nature: number;
@@ -273,7 +274,8 @@ export async function createChartAccount(
       entityId,
       ownerId,
       code,
-      shortCode: null,
+      shortCode: input.short_code ?? null,
+
       description: clip(input.description, 200),
       accountType: input.account_type,
       parentId: input.parent_id,
@@ -297,6 +299,7 @@ export async function updateChartAccount(
   accountId: string,
   input: {
     code: string;
+    short_code?: string | null;
     description: string;
     account_type: AccountType;
     currency: string | null;
@@ -308,6 +311,7 @@ export async function updateChartAccount(
   try {
     await updateDoc(doc(db, "entities", entityId, "chart_of_accounts", accountId), {
       code,
+      shortCode: input.short_code ?? null,
       description: clip(input.description, 200),
       level: expectedLevel(code),
       currency:
@@ -349,7 +353,14 @@ export async function deleteChartAccount(
   const hasChild = accounts.some((a) => a.parent_id === accountId);
   const usedByBank = banks.some((b) => b.ledger_account_id === accountId);
   const usedByCategory = categories.some((c) => c.ledger_account_id === accountId);
-  if (hasChild || usedByBank || usedByCategory) {
+  const used = await readAll(
+    query(
+      collection(db, "entities", entityId, "journal_entry_lines"),
+      where("ownerId", "==", ownerId),
+      where("accountId", "==", accountId),
+    ),
+  );
+  if (!used.empty || hasChild || usedByBank || usedByCategory) {
     throw new Error("Esta conta possui subcontas ou vínculos e não pode ser excluída. Inative-a.");
   }
   const path = `entities/${entityId}/chart_of_accounts/${accountId}`;
@@ -424,9 +435,8 @@ export async function listBankAccounts(
     const q = query(
       collection(db, "entities", entityId, "bank_accounts"),
       where("ownerId", "==", ownerId),
-      limit(500),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -545,9 +555,8 @@ export async function listContacts(entityId: string, ownerId: string): Promise<C
     const q = query(
       collection(db, "entities", entityId, "contacts"),
       where("ownerId", "==", ownerId),
-      limit(1000),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -651,9 +660,8 @@ export async function listCategories(entityId: string, ownerId: string): Promise
     const q = query(
       collection(db, "entities", entityId, "financial_categories"),
       where("ownerId", "==", ownerId),
-      limit(500),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -753,7 +761,7 @@ export interface ImportBatchRecord {
   imported_count: number;
   duplicate_count: number;
   ignored_count: number;
-  status: "confirmed" | "cancelled";
+  status: "confirmed" | "cancelled" | "processing" | "failed" | "deleting";
   created_at: string;
   updated_at: string;
 }
@@ -805,9 +813,8 @@ export async function listImportBatches(
     const q = query(
       collection(db, "entities", entityId, "import_batches"),
       where("ownerId", "==", ownerId),
-      limit(500),
     );
-    const snap = await getDocs(q);
+    const snap = await readAll(q);
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -851,16 +858,21 @@ export async function listImportBatches(
 export async function listBankTransactions(
   entityId: string,
   ownerId: string,
+  batch?: string,
 ): Promise<BankTransactionRecord[]> {
   const path = `entities/${entityId}/bank_transactions`;
   try {
     const q = query(
       collection(db, "entities", entityId, "bank_transactions"),
       where("ownerId", "==", ownerId),
-      limit(5000),
     );
-    const snap = await getDocs(q);
+    const [snap, batches] = await Promise.all([
+      readAll(batch ? query(q, where("batchId", "==", batch)) : q),
+      batch ? Promise.resolve([]) : listImportBatches(entityId, ownerId),
+    ]);
+    const valid = new Set(batches.filter((b) => b.status === "confirmed").map((b) => b.id));
     return snap.docs
+      .filter((d) => batch || valid.has(d.get("batchId")))
       .map((d) => {
         const data = d.data();
         return {
@@ -932,75 +944,104 @@ export async function confirmStatementImport(
   ownerId: string,
   input: ConfirmStatementImportInput,
 ): Promise<{ batchId: string; importedCount: number }> {
-  const batchId = newDocId("imp");
+  if (!input.rows.length) throw Error("Selecione movimentos");
   const currency = sanitizeCurrency(input.currency);
-  const batchPath = `entities/${entityId}/import_batches/${batchId}`;
-
-  try {
-    await setDoc(doc(db, "entities", entityId, "import_batches", batchId), {
-      entityId,
-      ownerId,
-      bankAccountId: input.bankAccountId,
-      fileName: clip(input.fileName, 255) || "extrato",
-      fileSha256: sanitizeHex(input.fileSha256),
-      format: input.format,
-      parserName: clip(input.parserName, 64) || "manual_table",
-      detectedInstitution: clipNullable(input.detectedInstitution, 120),
-      periodStart: clipNullable(input.periodStart, 20),
-      periodEnd: clipNullable(input.periodEnd, 20),
-      openingBalance: input.openingBalance,
-      closingBalance: input.closingBalance,
-      computedClosingBalance: input.computedClosingBalance,
-      balanceDiff: input.balanceDiff,
-      currency,
-      totalRows: Math.max(0, Math.trunc(input.totalRows)),
-      importedCount: Math.max(0, Math.trunc(input.rows.length)),
-      duplicateCount: Math.max(0, Math.trunc(input.duplicateCount)),
-      ignoredCount: Math.max(0, Math.trunc(input.ignoredCount)),
-      status: "confirmed",
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, batchPath);
-  }
-
-  const CHUNK = 400;
-  for (let i = 0; i < input.rows.length; i += CHUNK) {
-    const slice = input.rows.slice(i, i + CHUNK);
-    const wb = writeBatch(db);
-    for (const row of slice) {
-      const txnId = newDocId("btx");
-      wb.set(doc(db, "entities", entityId, "bank_transactions", txnId), {
+  const key = JSON.stringify([
+    input.bankAccountId,
+    input.fileSha256,
+    input.rows.map((r) => [r.sequence, r.dedupeHash, r.amount, r.txnDate]),
+  ]);
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+  const batchId =
+    "imp_" + Array.from(new Uint8Array(hash), (x) => x.toString(16).padStart(2, "0")).join("");
+  const ref = doc(db, "entities", entityId, "import_batches", batchId);
+  await runTransaction(db, async (t) => {
+    const existing = await t.get(ref);
+    if (existing.exists()) {
+      if (!["failed", "processing"].includes(existing.get("status")))
+        throw Error("Este lote já existe. Confira o histórico.");
+      t.update(ref, { status: "processing", updatedAt: serverTimestamp() });
+    } else
+      t.set(ref, {
         entityId,
         ownerId,
         bankAccountId: input.bankAccountId,
-        batchId,
-        txnDate: row.txnDate,
-        sequence: Math.max(0, Math.trunc(row.sequence)),
-        originalDescription: clip(row.originalDescription, 300) || "Movimento bancário",
-        originalHistory: clipNullable(row.originalHistory, 200),
-        complement: clipNullable(row.complement, 300),
-        externalId: clipNullable(row.externalId, 120),
-        amount: Number(row.amount.toFixed(2)),
-        direction: row.direction,
-        bankBalance: row.bankBalance !== null ? Number(row.bankBalance.toFixed(2)) : null,
+        fileName: clip(input.fileName, 255) || "extrato",
+        fileSha256: sanitizeHex(input.fileSha256),
+        format: input.format,
+        parserName: clip(input.parserName, 64) || "manual_table",
+        detectedInstitution: clipNullable(input.detectedInstitution, 120),
+        periodStart: clipNullable(input.periodStart, 20),
+        periodEnd: clipNullable(input.periodEnd, 20),
+        openingBalance: input.openingBalance,
+        closingBalance: input.closingBalance,
+        computedClosingBalance: input.computedClosingBalance,
+        balanceDiff: input.balanceDiff,
         currency,
-        sourceRef: clipNullable(row.sourceRef, 120),
-        dedupeHash: sanitizeDedupeHash(row.dedupeHash),
-        processingStatus: row.processingStatus,
-        notes: null,
+        totalRows: Math.max(0, Math.trunc(input.totalRows)),
+        importedCount: 0,
+        duplicateCount: Math.max(0, Math.trunc(input.duplicateCount)),
+        ignoredCount: Math.max(0, Math.trunc(input.ignoredCount)),
+        status: "processing",
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    }
-    try {
-      await wb.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `entities/${entityId}/bank_transactions`);
-    }
-  }
+  });
+  try {
+    let offset = 0;
+    while (offset < input.rows.length) {
+      offset = await runTransaction(db, async (wb) => {
+        const state = await wb.get(ref);
+        if (state.get("status") === "confirmed") return input.rows.length;
+        if (state.get("status") !== "processing") throw Error("Processamento interrompido");
+        const start = Number(state.get("importedCount"));
+        const slice = input.rows.slice(start, start + 300);
+        for (const [index, row] of slice.entries()) {
+          const txnId = batchId + "_" + (start + index);
+          wb.set(doc(db, "entities", entityId, "bank_transactions", txnId), {
+            entityId,
+            ownerId,
+            bankAccountId: input.bankAccountId,
+            batchId,
+            txnDate: row.txnDate,
+            sequence: Math.max(0, Math.trunc(row.sequence)),
+            originalDescription: clip(row.originalDescription, 300) || "Movimento bancário",
+            originalHistory: clipNullable(row.originalHistory, 200),
+            complement: clipNullable(row.complement, 300),
+            externalId: clipNullable(row.externalId, 120),
+            amount: cents(row.amount) / 100,
+            amountCents: cents(row.amount),
+            direction: row.direction,
+            bankBalance: row.bankBalance !== null ? Number(row.bankBalance.toFixed(2)) : null,
+            currency,
+            sourceRef: clipNullable(row.sourceRef, 120),
+            dedupeHash: sanitizeDedupeHash(row.dedupeHash),
+            processingStatus: row.processingStatus,
+            notes: null,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
 
+        const next = start + slice.length;
+        wb.update(ref, {
+          status: next === input.rows.length ? "confirmed" : "processing",
+          importedCount: next,
+          updatedAt: serverTimestamp(),
+        });
+        if (next === input.rows.length)
+          audit(wb, entityId, ownerId, "Importação concluída", { lote: batchId });
+        return next;
+      });
+    }
+  } catch (err) {
+    await runTransaction(db, async (t) => {
+      const prev = await t.get(ref);
+      if (prev.get("status") === "processing")
+        t.update(ref, { status: "failed", updatedAt: serverTimestamp() });
+    }).catch(() => {});
+    throw err;
+  }
   return { batchId, importedCount: input.rows.length };
 }
 
@@ -1029,43 +1070,76 @@ export async function updateBankTransaction(
   }
 }
 
-export async function deleteBankTransaction(entityId: string, txnId: string): Promise<void> {
-  const path = `entities/${entityId}/bank_transactions/${txnId}`;
-  try {
-    await deleteDoc(doc(db, "entities", entityId, "bank_transactions", txnId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+async function checkLinks(entityId: string, ownerId: string, ids: Set<string>) {
+  const matches = await readAll(
+    query(
+      collection(db, "entities", entityId, "controls"),
+      where("ownerId", "==", ownerId),
+      where("kind", "==", "match"),
+    ),
+  );
+  if (
+    matches.docs.some(
+      (m) =>
+        !m.get("data.undone") &&
+        String(m.get("data.bank"))
+          .split(",")
+          .some((id) => ids.has(id)),
+    )
+  )
+    throw Error("Desconcilie o extrato antes da exclusão.");
+  const links = await readAll(
+    query(
+      collection(db, "entities", entityId, "financial_transactions"),
+      where("ownerId", "==", ownerId),
+    ),
+  );
+  for (const row of links.docs) {
+    if (!ids.has(row.get("bankTransactionId"))) continue;
+    if (row.get("reconciliationStatus") === "reconciled")
+      throw Error("Desconcilie o movimento antes de excluir.");
+    if (row.get("accountingStatus") === "posted")
+      throw Error("Estorne o lançamento antes de excluir.");
+    throw Error(
+      "Remova primeiro o vínculo em Movimentações financeiras. A classificação será perdida.",
+    );
   }
 }
-
+export async function deleteBankTransaction(entityId: string, txnId: string) {
+  const uid = auth.currentUser?.uid;
+  if (!uid) throw Error("Sessão expirada");
+  await checkLinks(entityId, uid, new Set([txnId]));
+  const batch = writeBatch(db);
+  batch.delete(doc(db, "entities", entityId, "bank_transactions", txnId));
+  audit(batch, entityId, uid, "Exclusão de extrato", { movimento: txnId });
+  await batch.commit();
+}
 export async function deleteImportBatchWithTransactions(
   entityId: string,
   ownerId: string,
   batchId: string,
-): Promise<number> {
-  const all = await listBankTransactions(entityId, ownerId);
-  const linked = all.filter((t) => t.batch_id === batchId);
-
-  const CHUNK = 400;
-  for (let i = 0; i < linked.length; i += CHUNK) {
-    const slice = linked.slice(i, i + CHUNK);
-    const wb = writeBatch(db);
-    for (const txn of slice) {
-      wb.delete(doc(db, "entities", entityId, "bank_transactions", txn.id));
-    }
-    try {
-      await wb.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `entities/${entityId}/bank_transactions`);
-    }
+) {
+  const linked = await listBankTransactions(entityId, ownerId, batchId);
+  await checkLinks(entityId, ownerId, new Set(linked.map((t) => t.id)));
+  const ref = doc(db, "entities", entityId, "import_batches", batchId);
+  const cutoff = await getDoc(controlRef(entityId, "period"));
+  if (linked.some((l) => l.txn_date <= (cutoff.get("date") ?? "")))
+    throw Error("Há movimentos em período encerrado");
+  await runTransaction(db, async (t) => {
+    const b = await t.get(ref);
+    if (b.get("status") === "processing" && Date.now() - b.get("updatedAt").toMillis() < 120000)
+      throw Error("Aguarde o processamento");
+    t.update(ref, { status: "deleting", updatedAt: serverTimestamp() });
+  });
+  for (let i = 0; i < linked.length; i += 10) {
+    const batch = writeBatch(db);
+    for (const tx of linked.slice(i, i + 10))
+      batch.delete(doc(db, "entities", entityId, "bank_transactions", tx.id));
+    await batch.commit();
   }
-
-  const batchPath = `entities/${entityId}/import_batches/${batchId}`;
-  try {
-    await deleteDoc(doc(db, "entities", entityId, "import_batches", batchId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, batchPath);
-  }
-
+  const batch = writeBatch(db);
+  batch.delete(ref);
+  audit(batch, entityId, ownerId, "Exclusão de lote", { lote: batchId });
+  await batch.commit();
   return linked.length;
 }
