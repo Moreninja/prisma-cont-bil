@@ -1,0 +1,148 @@
+import { parseDelimited } from "./chart-import";
+import { pdfItemsToGrid, type PdfTextItem } from "./pdf-table";
+import {
+  computeFileSha256Hex,
+  type RawStatementInput,
+  type StatementFormat,
+} from "./statement-import";
+import { normalizeXlsxZipBuffer } from "./xlsx-zip-fix";
+
+export interface LoadedStatementFile extends RawStatementInput {
+  fileName: string;
+  fileSha256: string;
+  sizeBytes: number;
+}
+
+function pdfItemsToChronologicalLines(items: readonly PdfTextItem[]): string[] {
+  const clean = items.filter((i) => i.text.trim() !== "");
+  const sorted = [...clean].sort((a, b) => a.page - b.page || b.y - a.y || a.x - b.x);
+  const lines: PdfTextItem[][] = [];
+  for (const item of sorted) {
+    const last = lines.at(-1);
+    const ref = last?.[0];
+    if (last && ref && ref.page === item.page && Math.abs(ref.y - item.y) <= 3) {
+      last.push(item);
+    } else {
+      lines.push([item]);
+    }
+  }
+  return lines.map((line) => {
+    line.sort((a, b) => a.x - b.x);
+    return line
+      .map((i) => i.text.trim())
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  });
+}
+
+function decodeTextBuffer(buffer: ArrayBuffer): string {
+  let text = new TextDecoder("utf-8", { fatal: false }).decode(buffer);
+  if (text.includes("\uFFFD")) {
+    text = new TextDecoder("windows-1252").decode(buffer);
+  }
+  return text.replace(/^\uFEFF/, "");
+}
+
+/** Reads PDF, CSV, XLS, XLSX or OFX bank statement files locally in the browser. */
+export async function readStatementFile(file: File): Promise<LoadedStatementFile> {
+  const lower = file.name.toLowerCase();
+  const buffer = await file.arrayBuffer();
+  const fileSha256 = await computeFileSha256Hex(buffer);
+
+  if (lower.endsWith(".ofx") || lower.endsWith(".qfx")) {
+    const text = decodeTextBuffer(buffer);
+    if (!/<STMTTRN>/i.test(text) && !/<OFX>/i.test(text)) {
+      throw new Error("Arquivo OFX inválido ou sem bloco de transações (<STMTTRN>).");
+    }
+    return {
+      fileName: file.name,
+      fileSha256,
+      sizeBytes: file.size,
+      format: "ofx",
+      text,
+      notes: [],
+    };
+  }
+
+  if (lower.endsWith(".pdf")) {
+    const pdfjs = await import("pdfjs-dist");
+    const worker = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
+    pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(buffer) }).promise;
+    const items: PdfTextItem[] = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      const page = await doc.getPage(p);
+      const content = await page.getTextContent();
+      for (const item of content.items) {
+        if (!("str" in item)) continue;
+        items.push({
+          text: item.str,
+          x: Number(item.transform[4] ?? 0),
+          y: Number(item.transform[5] ?? 0),
+          page: p,
+        });
+      }
+    }
+    if (items.length === 0) {
+      throw new Error(
+        "Este PDF não contém texto selecionável (parece digitalizado). Exporte o extrato em PDF de texto, CSV, Excel ou OFX.",
+      );
+    }
+    const pdfLines = pdfItemsToChronologicalLines(items);
+    const { rows } = pdfItemsToGrid(items);
+    return {
+      fileName: file.name,
+      fileSha256,
+      sizeBytes: file.size,
+      format: "pdf",
+      grid: rows,
+      pdfLines,
+      notes: [`${doc.numPages} página(s) de PDF lidas localmente.`],
+    };
+  }
+
+  if (lower.endsWith(".xlsx") || lower.endsWith(".xls")) {
+    const XLSX = await import("xlsx");
+    const normalized = normalizeXlsxZipBuffer(buffer);
+    const book = XLSX.read(normalized, { type: "array" });
+    const sheetName = book.SheetNames[0];
+    const sheet = sheetName ? book.Sheets[sheetName] : undefined;
+    if (!sheet) throw new Error("A planilha está vazia.");
+    const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      raw: false,
+      defval: "",
+    });
+    const grid = raw
+      .map((r) => r.map((c) => String(c ?? "").trim()))
+      .filter((r) => r.some((c) => c !== ""));
+    const format: StatementFormat = lower.endsWith(".xls") ? "xls" : "xlsx";
+    const notes =
+      book.SheetNames.length > 1
+        ? [`Foi lida a primeira aba ("${sheetName}") de ${book.SheetNames.length}.`]
+        : [];
+    return {
+      fileName: file.name,
+      fileSha256,
+      sizeBytes: file.size,
+      format,
+      grid,
+      notes,
+    };
+  }
+
+  if (lower.endsWith(".csv") || lower.endsWith(".txt")) {
+    const text = decodeTextBuffer(buffer);
+    return {
+      fileName: file.name,
+      fileSha256,
+      sizeBytes: file.size,
+      format: "csv",
+      grid: parseDelimited(text),
+      notes: [],
+    };
+  }
+
+  throw new Error("Formato não suportado. Use PDF, CSV, XLS, XLSX ou OFX.");
+}

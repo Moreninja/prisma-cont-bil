@@ -8,6 +8,7 @@ import {
   natureLabel,
   TYPE_LABEL,
   codeSegments,
+  compareCodes,
   expectedLevel,
   type AccountType,
   type TreeNode,
@@ -25,13 +26,21 @@ import {
   type Decision,
 } from "@/lib/chart-import";
 import { friendlyError } from "@/lib/format";
-import { supabase } from "@/integrations/supabase/client";
+import {
+  createChartAccount,
+  deleteChartAccount,
+  importChartAccounts,
+  listChartAccounts,
+  toggleChartAccountActive,
+  updateChartAccount,
+} from "@/integrations/firebase/db";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Card, CardContent } from "@/components/ui/card";
+import { AccountCombobox } from "@/components/account-combobox";
 import {
   Select,
   SelectContent,
@@ -96,7 +105,7 @@ const emptyForm: FormState = {
 };
 
 export function ChartOfAccountsPage() {
-  const { entity, canEdit } = useEntity();
+  const { user, entity, canEdit } = useEntity();
   const queryClient = useQueryClient();
   const { data: accounts = [], isLoading } = useAccounts(entity.id);
 
@@ -141,6 +150,14 @@ export function ChartOfAccountsPage() {
     return filter(tree);
   }, [tree, visible]);
 
+  const syntheticActiveAccounts = useMemo(
+    () =>
+      accounts
+        .filter((a) => a.account_type === "synthetic" && a.is_active)
+        .sort((a, b) => compareCodes(a.code, b.code)),
+    [accounts],
+  );
+
   const siblingCodes = (parentCode: string | null) =>
     accounts
       .filter((a) => {
@@ -149,17 +166,31 @@ export function ChartOfAccountsPage() {
       })
       .map((a) => a.code);
 
+  const nextFreeCode = (parentCode: string | null, type: AccountType) => {
+    const siblings = siblingCodes(parentCode);
+    const existing = new Set(accounts.map((a) => a.code));
+    let candidate = suggestNextChildCode(parentCode, siblings, type);
+    let guard = 0;
+    while (existing.has(candidate) && guard < 1000) {
+      siblings.push(candidate);
+      candidate = suggestNextChildCode(parentCode, siblings, type);
+      guard++;
+    }
+    return candidate;
+  };
+
   const startCreate = (parent: AccountRow | null) => {
     const parentCode = parent?.code ?? null;
-    const childType: AccountType = parent === null ? "synthetic" : "analytic";
+    const childType: AccountType =
+      parent === null ? "synthetic" : parent.level >= 3 ? "analytic" : "synthetic";
     setForm({
       ...emptyForm,
-      accountType: parent === null ? "synthetic" : parent.level >= 3 ? "analytic" : "synthetic",
+      accountType: childType,
       nature: parent ? String(parent.nature) : "",
-      currency: parent?.currency ?? "",
+      currency: parent?.currency ?? entity.functionalCurrency ?? "BRL",
       parentId: parent?.id ?? null,
       parentCode,
-      code: suggestNextChildCode(parentCode, siblingCodes(parentCode), childType),
+      code: nextFreeCode(parentCode, childType),
     });
   };
 
@@ -201,49 +232,53 @@ export function ChartOfAccountsPage() {
     }
     setBusy(true);
     const trimmedCode = form.code.trim();
-    const payload = {
-      entity_id: entity.id,
-      code: trimmedCode,
-      description: form.description.trim(),
-      account_type: form.accountType,
-      level: expectedLevel(trimmedCode),
-      nature: Number(form.nature),
-      currency: form.accountType === "analytic" ? form.currency.toUpperCase() : null,
-      parent_id: form.parentId,
-      is_active: form.isActive,
-    };
-    const { error } = form.id
-      ? await supabase.from("chart_of_accounts").update(payload).eq("id", form.id)
-      : await supabase.from("chart_of_accounts").insert(payload);
-    setBusy(false);
-    if (error) {
+    try {
+      if (form.id) {
+        await updateChartAccount(entity.id, form.id, {
+          code: trimmedCode,
+          description: form.description.trim(),
+          account_type: form.accountType,
+          currency: form.accountType === "analytic" ? form.currency.toUpperCase() : null,
+          is_active: form.isActive,
+        });
+      } else {
+        await createChartAccount(entity.id, user.uid, {
+          code: trimmedCode,
+          description: form.description.trim(),
+          account_type: form.accountType,
+          nature: Number(form.nature),
+          currency: form.accountType === "analytic" ? form.currency.toUpperCase() : null,
+          parent_id: form.parentId,
+          is_active: form.isActive,
+        });
+      }
+      toast.success(form.id ? "Conta atualizada." : "Conta criada.");
+      setForm(null);
+      void queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
+    } catch (error) {
       toast.error(friendlyError(error));
-      return;
+    } finally {
+      setBusy(false);
     }
-    toast.success(form.id ? "Conta atualizada." : "Conta criada.");
-    setForm(null);
-    void queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
   };
 
   const toggleActive = async (a: AccountRow) => {
-    const { error } = await supabase
-      .from("chart_of_accounts")
-      .update({ is_active: !a.is_active })
-      .eq("id", a.id);
-    if (error) toast.error(friendlyError(error));
-    else {
+    try {
+      await toggleChartAccountActive(entity.id, a.id, !a.is_active);
       toast.success(a.is_active ? "Conta inativada." : "Conta reativada.");
       void queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
+    } catch (error) {
+      toast.error(friendlyError(error));
     }
   };
 
   const remove = async (a: AccountRow) => {
-    const { error } = await supabase.from("chart_of_accounts").delete().eq("id", a.id);
-    if (error)
-      toast.error(friendlyError(error, "Não foi possível excluir. A conta pode estar em uso."));
-    else {
+    try {
+      await deleteChartAccount(entity.id, user.uid, a.id);
       toast.success("Conta excluída.");
       void queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
+    } catch (error) {
+      toast.error(friendlyError(error, "Não foi possível excluir. A conta pode estar em uso."));
     }
   };
 
@@ -332,7 +367,7 @@ export function ChartOfAccountsPage() {
           <div className="flex gap-2">
             <ChartImport entity={entity.id} />
             <Button onClick={() => startCreate(null)}>
-              <CirclePlus className="size-4" /> Nova conta raiz
+              <CirclePlus className="size-4" /> Nova conta
             </Button>
           </div>
         )}
@@ -408,6 +443,35 @@ export function ChartOfAccountsPage() {
           </DialogHeader>
           {form && (
             <form className="grid gap-3" onSubmit={submit}>
+              {form.id === null && (
+                <div className="grid gap-1.5">
+                  <Label>Conta sintética superior (pai)</Label>
+                  <AccountCombobox
+                    allowCreate={false}
+                    accounts={syntheticActiveAccounts}
+                    value={form.parentId ?? "__root__"}
+                    onValueChange={(nextParentId) => {
+                      const parent =
+                        nextParentId === "__root__"
+                          ? null
+                          : (accounts.find((a) => a.id === nextParentId) ?? null);
+                      const nextType: AccountType =
+                        parent === null ? "synthetic" : form.accountType;
+                      setForm({
+                        ...form,
+                        parentId: parent?.id ?? null,
+                        parentCode: parent?.code ?? null,
+                        accountType: nextType,
+                        nature: parent ? String(parent.nature) : form.nature,
+                        code: nextFreeCode(parent?.code ?? null, nextType),
+                      });
+                    }}
+                    clearOption={{ value: "__root__", label: "Nenhuma (conta raiz)" }}
+                    placeholder="Pesquisar conta sintética..."
+                    searchPlaceholder="Pesquisar conta sintética por código ou nome..."
+                  />
+                </div>
+              )}
               <div className="grid gap-1.5">
                 <Label htmlFor="acc-code">Código</Label>
                 <Input
@@ -432,7 +496,15 @@ export function ChartOfAccountsPage() {
                   <Label>Tipo</Label>
                   <Select
                     value={form.accountType}
-                    onValueChange={(v) => setForm({ ...form, accountType: v as AccountType })}
+                    onValueChange={(v) => {
+                      const nextType = v as AccountType;
+                      setForm({
+                        ...form,
+                        accountType: nextType,
+                        code:
+                          form.id === null ? nextFreeCode(form.parentCode, nextType) : form.code,
+                      });
+                    }}
                     disabled={form.id !== null}
                   >
                     <SelectTrigger>
@@ -449,7 +521,7 @@ export function ChartOfAccountsPage() {
                   <Select
                     value={form.nature}
                     onValueChange={(v) => setForm({ ...form, nature: v })}
-                    disabled={form.id !== null}
+                    disabled={form.id !== null || form.parentId !== null}
                   >
                     <SelectTrigger>
                       <SelectValue placeholder="Selecione" />
@@ -503,6 +575,7 @@ export function ChartOfAccountsPage() {
 // ---- importação ----
 
 function ChartImport({ entity }: { entity: string }) {
+  const { user } = useEntity();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [grid, setGrid] = useState<string[][] | null>(null);
@@ -531,11 +604,8 @@ function ChartImport({ entity }: { entity: string }) {
     setDecisions({});
     setGrid(null);
     try {
-      const { data } = await supabase
-        .from("chart_of_accounts")
-        .select("code")
-        .eq("entity_id", entity);
-      setExistingCodes(new Set((data ?? []).map((r) => r.code)));
+      const existingList = await listChartAccounts(entity, user.uid);
+      setExistingCodes(new Set(existingList.map((r) => r.code)));
       const result = await readTableFile(file);
       setGrid(result.grid);
       setNotes(result.notes);
@@ -549,27 +619,16 @@ function ChartImport({ entity }: { entity: string }) {
 
   const confirm = async () => {
     setBusy(true);
-    const payload = resolved.accounts.map((a) => ({
-      code: a.code,
-      description: a.description,
-      account_type: a.account_type,
-      parent_code: a.parent_code,
-      level: a.level,
-      nature: a.nature,
-      currency: a.currency,
-    }));
-    const { error } = await supabase.rpc("import_chart_of_accounts", {
-      _entity: entity,
-      _accounts: payload,
-    });
-    setBusy(false);
-    if (error) {
+    try {
+      const count = await importChartAccounts(entity, user.uid, resolved.accounts);
+      toast.success(`${count} contas importadas.`);
+      setOpen(false);
+      void queryClient.invalidateQueries({ queryKey: keys.accounts(entity) });
+    } catch (error) {
       toast.error(friendlyError(error));
-      return;
+    } finally {
+      setBusy(false);
     }
-    toast.success(`${resolved.accounts.length} contas importadas.`);
-    setOpen(false);
-    void queryClient.invalidateQueries({ queryKey: keys.accounts(entity) });
   };
 
   return (

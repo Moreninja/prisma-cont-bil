@@ -1,0 +1,1111 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Private per-user preferences and active accounting entity selection.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "activeEntityId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "ID of the currently active accounting entity, or empty string if none."
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark", "system"],
+          "maxLength": 16,
+          "description": "UI color theme preference."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": ["userId", "theme", "createdAt", "updatedAt"]
+    },
+    "Entity": {
+      "title": "Entity",
+      "description": "Accounting entity owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the entity owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the accounting entity."
+        },
+        "functionalCurrency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$",
+          "description": "ISO 4217 3-letter currency code."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner"],
+          "maxLength": 16,
+          "description": "Owner role label."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": ["ownerId", "name", "functionalCurrency", "role", "createdAt", "updatedAt"]
+    },
+    "ChartAccount": {
+      "title": "ChartAccount",
+      "description": "Account entry inside an entity's chart of accounts.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^\\d+(\\.\\d+)*$"
+        },
+        "shortCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "accountType": {
+          "type": "string",
+          "enum": ["synthetic", "analytic"],
+          "maxLength": 16
+        },
+        "parentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "level": {
+          "type": "integer"
+        },
+        "nature": {
+          "type": "integer"
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 3
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "allowClassification": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "code",
+        "description",
+        "accountType",
+        "level",
+        "nature",
+        "isActive",
+        "allowClassification",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BankAccount": {
+      "title": "BankAccount",
+      "description": "Bank account linked to an analytic ledger account inside an entity.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "institutionName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "bankCode": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "branch": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "accountNumber": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "accountType": {
+          "type": "string",
+          "enum": ["checking", "savings", "investment", "payment", "reserve", "benefit", "other"],
+          "maxLength": 20
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "ledgerAccountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "openingBalance": {
+          "type": "number"
+        },
+        "openingBalanceDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "color": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "icon": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "institutionName",
+        "name",
+        "accountType",
+        "currency",
+        "ledgerAccountId",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Contact": {
+      "title": "Contact",
+      "description": "Supplier or customer record scoped to an accounting entity.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "legalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "taxId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "personType": {
+          "type": "string",
+          "enum": ["pf", "pj"],
+          "maxLength": 8
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["supplier", "customer", "both"],
+          "maxLength": 16
+        },
+        "defaultCategoryId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "defaultReference": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "legalName",
+        "personType",
+        "kind",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FinancialCategory": {
+      "title": "FinancialCategory",
+      "description": "Friendly financial category linked to an analytic ledger account.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "ledgerAccountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "name",
+        "ledgerAccountId",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ImportBatch": {
+      "title": "ImportBatch",
+      "description": "Metadata and balance summary for a bank statement import batch.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bankAccountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "fileSha256": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]+$"
+        },
+        "format": {
+          "type": "string",
+          "enum": ["pdf", "csv", "xls", "xlsx", "ofx"],
+          "maxLength": 8
+        },
+        "parserName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "detectedInstitution": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "periodStart": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "periodEnd": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "openingBalance": {
+          "type": "number"
+        },
+        "closingBalance": {
+          "type": "number"
+        },
+        "computedClosingBalance": {
+          "type": "number"
+        },
+        "balanceDiff": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "totalRows": {
+          "type": "integer"
+        },
+        "importedCount": {
+          "type": "integer"
+        },
+        "duplicateCount": {
+          "type": "integer"
+        },
+        "ignoredCount": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["confirmed", "cancelled"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "bankAccountId",
+        "fileName",
+        "fileSha256",
+        "format",
+        "parserName",
+        "currency",
+        "totalRows",
+        "importedCount",
+        "duplicateCount",
+        "ignoredCount",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BankTransaction": {
+      "title": "BankTransaction",
+      "description": "Individual bank statement movement imported into an accounting entity.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bankAccountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "batchId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "txnDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "sequence": {
+          "type": "integer"
+        },
+        "originalDescription": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "originalHistory": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "complement": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "externalId": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "amount": {
+          "type": "number"
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["in", "out"],
+          "maxLength": 8
+        },
+        "bankBalance": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "sourceRef": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "dedupeHash": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "processingStatus": {
+          "type": "string",
+          "enum": ["imported", "review", "duplicate", "ignored"],
+          "maxLength": 16
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "bankAccountId",
+        "batchId",
+        "txnDate",
+        "sequence",
+        "originalDescription",
+        "amount",
+        "direction",
+        "currency",
+        "dedupeHash",
+        "processingStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClassificationRule": {
+      "title": "ClassificationRule",
+      "description": "Automatic rule that classifies pending financial transactions by description, bank, direction, or amount range.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "priority": {
+          "type": "integer"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "matchType": {
+          "type": "string",
+          "enum": ["contains", "starts_with", "equals"],
+          "maxLength": 16
+        },
+        "pattern": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "institutionName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "bankAccountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["in", "out"],
+          "maxLength": 8
+        },
+        "minAmount": {
+          "type": "number"
+        },
+        "maxAmount": {
+          "type": "number"
+        },
+        "setContactId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "setCategoryId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "setReference": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "name",
+        "priority",
+        "isActive",
+        "matchType",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FinancialTransaction": {
+      "title": "FinancialTransaction",
+      "description": "Classified financial transaction linked to an optional bank statement movement, category, contact, transfer pair, and journal entry.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bankTransactionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "bankAccountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "txnDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "competenceDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "contactId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "categoryId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reference": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "amount": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "classificationStatus": {
+          "type": "string",
+          "enum": ["pending", "partial", "classified", "review", "ignored"],
+          "maxLength": 16
+        },
+        "accountingStatus": {
+          "type": "string",
+          "enum": ["pending", "posted"],
+          "maxLength": 16
+        },
+        "reconciliationStatus": {
+          "type": "string",
+          "enum": ["pending", "reconciled"],
+          "maxLength": 16
+        },
+        "isTransfer": {
+          "type": "boolean"
+        },
+        "transferPairTxnId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "journalEntryId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "hasSplits": {
+          "type": "boolean"
+        },
+        "ignoreReason": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "bankAccountId",
+        "txnDate",
+        "competenceDate",
+        "description",
+        "amount",
+        "currency",
+        "classificationStatus",
+        "accountingStatus",
+        "reconciliationStatus",
+        "isTransfer",
+        "hasSplits",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FinancialSplit": {
+      "title": "FinancialSplit",
+      "description": "Category/contact split line belonging to a financial transaction.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "financialTransactionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "categoryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contactId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reference": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "amount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "financialTransactionId",
+        "categoryId",
+        "amount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Double-entry accounting journal entry header.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entryDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "origin": {
+          "type": "string",
+          "enum": [
+            "manual",
+            "financial",
+            "transfer",
+            "opening",
+            "closing",
+            "adjustment",
+            "reversal"
+          ],
+          "maxLength": 16
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "posted", "reversed"],
+          "maxLength": 16
+        },
+        "totalDebit": {
+          "type": "number"
+        },
+        "totalCredit": {
+          "type": "number"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reversalOf": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reversedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "financialTransactionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "entryDate",
+        "description",
+        "origin",
+        "status",
+        "totalDebit",
+        "totalCredit",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "JournalEntryLine": {
+      "title": "JournalEntryLine",
+      "description": "Single debit or credit line inside a double-entry journal entry.",
+      "type": "object",
+      "properties": {
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lineNo": {
+          "type": "integer"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "debit": {
+          "type": "number"
+        },
+        "credit": {
+          "type": "number"
+        },
+        "memo": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "contactId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 3
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entityId",
+        "ownerId",
+        "entryId",
+        "lineNo",
+        "accountId",
+        "debit",
+        "credit",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/user_settings/{userId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Private user settings document keyed by Firebase Auth UID."
+    },
+    "/entities/{entityId}": {
+      "schema": { "$ref": "#/entities/Entity" },
+      "description": "Accounting entities owned by authenticated users."
+    },
+    "/entities/{entityId}/chart_of_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/ChartAccount" },
+      "description": "Chart of accounts records belonging to an accounting entity."
+    },
+    "/entities/{entityId}/bank_accounts/{bankAccountId}": {
+      "schema": { "$ref": "#/entities/BankAccount" },
+      "description": "Bank accounts belonging to an accounting entity."
+    },
+    "/entities/{entityId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/Contact" },
+      "description": "Suppliers and customers belonging to an accounting entity."
+    },
+    "/entities/{entityId}/financial_categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/FinancialCategory" },
+      "description": "Financial categories belonging to an accounting entity."
+    },
+    "/entities/{entityId}/import_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/ImportBatch" },
+      "description": "Bank statement import batches belonging to an accounting entity."
+    },
+    "/entities/{entityId}/bank_transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/BankTransaction" },
+      "description": "Imported bank statement transactions belonging to an accounting entity."
+    },
+    "/entities/{entityId}/classification_rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/ClassificationRule" },
+      "description": "Automatic classification rules belonging to an accounting entity."
+    },
+    "/entities/{entityId}/financial_transactions/{txnId}": {
+      "schema": { "$ref": "#/entities/FinancialTransaction" },
+      "description": "Classified financial transactions belonging to an accounting entity."
+    },
+    "/entities/{entityId}/financial_splits/{splitId}": {
+      "schema": { "$ref": "#/entities/FinancialSplit" },
+      "description": "Category split lines belonging to financial transactions."
+    },
+    "/entities/{entityId}/journal_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/JournalEntry" },
+      "description": "Double-entry accounting journal entries belonging to an accounting entity."
+    },
+    "/entities/{entityId}/journal_entry_lines/{lineId}": {
+      "schema": { "$ref": "#/entities/JournalEntryLine" },
+      "description": "Individual debit or credit lines belonging to double-entry journal entries."
+    }
+  }
+}

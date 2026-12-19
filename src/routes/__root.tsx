@@ -12,7 +12,8 @@ import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
-import { supabase } from "@/integrations/supabase/client";
+import { onAuthStateChanged } from "firebase/auth";
+import { auth } from "@/lib/firebase";
 import { Toaster } from "@/components/ui/sonner";
 import { applyStoredTheme } from "@/lib/theme";
 
@@ -38,31 +39,72 @@ function NotFoundComponent() {
   );
 }
 
+const CHUNK_RELOAD_KEY = "cf_chunk_reload_at";
+
+function isDynamicImportError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : String(error ?? "");
+  return (
+    message.includes("Failed to fetch dynamically imported module") ||
+    message.includes("Importing a module script failed") ||
+    message.includes("error loading dynamically imported module")
+  );
+}
+
+function tryReloadOnceForChunkError(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const last = Number(window.sessionStorage.getItem(CHUNK_RELOAD_KEY) ?? "0");
+    if (Date.now() - last < 15_000) return false;
+    window.sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()));
+    window.location.reload();
+    return true;
+  } catch {
+    window.location.reload();
+    return true;
+  }
+}
+
 function ErrorComponent({ error, reset }: ErrorComponentProps) {
-  console.error(error);
+  const isChunkError = isDynamicImportError(error);
   const router = useRouter();
+
   useEffect(() => {
+    if (isChunkError && tryReloadOnceForChunkError()) {
+      return;
+    }
+    console.error(error);
     reportLovableError(error, { boundary: "tanstack_root_error_component" });
-  }, [error]);
+  }, [error, isChunkError]);
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4">
       <div className="max-w-md text-center">
         <h1 className="text-xl font-semibold tracking-tight text-foreground">
-          Esta página não carregou
+          {isChunkError ? "Atualizando aplicação..." : "Esta página não carregou"}
         </h1>
         <p className="mt-2 text-sm text-muted-foreground">
-          Algo deu errado. Tente novamente ou volte ao início.
+          {isChunkError
+            ? "Uma nova versão foi carregada. Recarregue a página para continuar."
+            : "Algo deu errado. Tente novamente ou volte ao início."}
         </p>
         <div className="mt-6 flex flex-wrap justify-center gap-2">
           <button
             onClick={() => {
+              if (isChunkError) {
+                window.location.reload();
+                return;
+              }
               router.invalidate();
               reset();
             }}
             className="inline-flex items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
           >
-            Tentar novamente
+            {isChunkError ? "Recarregar página" : "Tentar novamente"}
           </button>
           <a
             href="/"
@@ -141,12 +183,26 @@ function RootComponent() {
 
   useEffect(() => {
     applyStoredTheme();
-    const { data } = supabase.auth.onAuthStateChange((event) => {
-      if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
+    const onPreloadError = (event: Event) => {
+      event.preventDefault();
+      tryReloadOnceForChunkError();
+    };
+    window.addEventListener("vite:preloadError", onPreloadError);
+
+    let initialized = false;
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (!initialized) {
+        initialized = true;
+        return;
+      }
       void router.invalidate();
-      if (event !== "SIGNED_OUT") void queryClient.invalidateQueries();
+      if (user) void queryClient.invalidateQueries();
+      else queryClient.clear();
     });
-    return () => data.subscription.unsubscribe();
+    return () => {
+      window.removeEventListener("vite:preloadError", onPreloadError);
+      unsubscribe();
+    };
   }, [router, queryClient]);
 
   return (

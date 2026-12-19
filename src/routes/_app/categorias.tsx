@@ -1,7 +1,7 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
+import { saveCategory, toggleCategoryActive } from "@/integrations/firebase/db";
 import { useEntity } from "@/hooks/use-entity";
 import { useAccounts, useCategories, keys, type Category } from "@/hooks/use-cadastros";
 import { friendlyError } from "@/lib/format";
@@ -10,13 +10,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
@@ -24,6 +17,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { AccountCombobox } from "@/components/account-combobox";
 import { toast } from "sonner";
 import { MoreHorizontal, Pencil, Plus, Tags } from "lucide-react";
 
@@ -41,7 +35,7 @@ interface FormState {
 const empty: FormState = { id: null, name: "", ledger_account_id: "", is_active: true };
 
 function CategoriesPage() {
-  const { entity, canEdit } = useEntity();
+  const { user, entity, canEdit } = useEntity();
   const queryClient = useQueryClient();
   const { data: categories = [], isLoading } = useCategories(entity.id);
   const { data: accounts = [] } = useAccounts(entity.id);
@@ -61,35 +55,34 @@ function CategoriesPage() {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!form) return;
-    setBusy(true);
-    const payload = {
-      entity_id: entity.id,
-      name: form.name.trim(),
-      ledger_account_id: form.ledger_account_id,
-      is_active: form.is_active,
-    };
-    const { error } = form.id
-      ? await supabase.from("financial_categories").update(payload).eq("id", form.id)
-      : await supabase.from("financial_categories").insert(payload);
-    setBusy(false);
-    if (error) {
-      toast.error(friendlyError(error));
+    if (!form.ledger_account_id) {
+      toast.error("Selecione a conta contábil vinculada (analítica).");
       return;
     }
-    toast.success(form.id ? "Categoria atualizada." : "Categoria criada.");
-    setForm(null);
-    void queryClient.invalidateQueries({ queryKey: keys.categories(entity.id) });
+    setBusy(true);
+    try {
+      await saveCategory(entity.id, user.uid, form.id, {
+        name: form.name.trim(),
+        ledger_account_id: form.ledger_account_id,
+        is_active: form.is_active,
+      });
+      toast.success(form.id ? "Categoria atualizada." : "Categoria criada.");
+      setForm(null);
+      void queryClient.invalidateQueries({ queryKey: keys.categories(entity.id) });
+    } catch (error) {
+      toast.error(friendlyError(error));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const toggleActive = async (c: Category) => {
-    const { error } = await supabase
-      .from("financial_categories")
-      .update({ is_active: !c.is_active })
-      .eq("id", c.id);
-    if (error) toast.error(friendlyError(error));
-    else {
+    try {
+      await toggleCategoryActive(entity.id, c.id, !c.is_active);
       void queryClient.invalidateQueries({ queryKey: keys.categories(entity.id) });
       toast.success(c.is_active ? "Categoria inativada." : "Categoria reativada.");
+    } catch (error) {
+      toast.error(friendlyError(error));
     }
   };
 
@@ -191,22 +184,12 @@ function CategoriesPage() {
               </div>
               <div className="grid gap-1.5">
                 <Label>Conta contábil vinculada (analítica) *</Label>
-                <Select
-                  required
+                <AccountCombobox
+                  accounts={analytic}
                   value={form.ledger_account_id}
                   onValueChange={(v) => setForm({ ...form, ledger_account_id: v })}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Selecione a conta contábil" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {analytic.map((a) => (
-                      <SelectItem key={a.id} value={a.id}>
-                        {a.code} · {a.description}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  placeholder="Selecione a conta contábil"
+                />
               </div>
               <Button type="submit" disabled={busy || analytic.length === 0}>
                 {analytic.length === 0

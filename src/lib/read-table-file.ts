@@ -1,5 +1,6 @@
 import { parseDelimited } from "./chart-import";
 import { pdfItemsToGrid, type PdfTextItem } from "./pdf-table";
+import { normalizeXlsxZipBuffer } from "./xlsx-zip-fix";
 
 export interface TableFile {
   grid: string[][];
@@ -40,7 +41,8 @@ export async function readTableFile(file: File): Promise<TableFile> {
   }
   if (name.endsWith(".xlsx") || name.endsWith(".xls")) {
     const XLSX = await import("xlsx");
-    const book = XLSX.read(await file.arrayBuffer(), { type: "array" });
+    const normalized = normalizeXlsxZipBuffer(await file.arrayBuffer());
+    const book = XLSX.read(normalized, { type: "array" });
     const sheetName = book.SheetNames[0];
     const sheet = sheetName ? book.Sheets[sheetName] : undefined;
     if (!sheet) throw new Error("A planilha está vazia.");

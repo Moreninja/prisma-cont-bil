@@ -9,7 +9,6 @@ import {
   LineChart,
   ListTree,
   Building2,
-  Users,
   Tags,
   Wand2,
   Flag,
@@ -32,7 +31,6 @@ export interface NavItem {
     | "/dre"
     | "/plano-de-contas"
     | "/contas-bancarias"
-    | "/fornecedores-clientes"
     | "/categorias"
     | "/regras-classificacao"
     | "/saldos-abertura"
@@ -52,20 +50,19 @@ export const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   {
     label: "Financeiro",
     items: [
-      { title: "Extratos Bancários", to: "/extratos", icon: Landmark, pendingPhase: 2 },
+      { title: "Extratos Bancários", to: "/extratos", icon: Landmark },
       {
         title: "Movimentações Financeiras",
         to: "/movimentacoes",
         icon: ArrowLeftRight,
-        pendingPhase: 3,
       },
-      { title: "Importações", to: "/importacoes", icon: Upload, pendingPhase: 2 },
+      { title: "Importações", to: "/importacoes", icon: Upload },
     ],
   },
   {
     label: "Contabilidade",
     items: [
-      { title: "Lançamentos Contábeis", to: "/lancamentos", icon: BookOpen, pendingPhase: 3 },
+      { title: "Lançamentos Contábeis", to: "/lancamentos", icon: BookOpen },
       { title: "Conciliação de Saldos", to: "/conciliacao", icon: Scale, pendingPhase: 4 },
       { title: "Balancete", to: "/balancete", icon: Table2, pendingPhase: 4 },
       { title: "DRE", to: "/dre", icon: LineChart, pendingPhase: 4 },
@@ -76,13 +73,11 @@ export const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     items: [
       { title: "Plano de Contas", to: "/plano-de-contas", icon: ListTree },
       { title: "Contas Bancárias", to: "/contas-bancarias", icon: Building2 },
-      { title: "Fornecedores e Clientes", to: "/fornecedores-clientes", icon: Users },
       { title: "Categorias Financeiras", to: "/categorias", icon: Tags },
       {
         title: "Regras de Classificação",
         to: "/regras-classificacao",
         icon: Wand2,
-        pendingPhase: 3,
       },
     ],
   },

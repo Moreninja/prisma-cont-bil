@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
+import { saveBankAccount, toggleBankAccountActive } from "@/integrations/firebase/db";
 import { useEntity } from "@/hooks/use-entity";
 import { useBankAccounts, useAccounts, keys } from "@/hooks/use-cadastros";
 import { formatDecimal, friendlyError, parseMoneyInput } from "@/lib/format";
@@ -23,6 +23,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { AccountCombobox } from "@/components/account-combobox";
 import { toast } from "sonner";
 import { Building2, MoreHorizontal, Pencil, Plus } from "lucide-react";
 
@@ -87,7 +88,7 @@ const empty: FormState = {
 };
 
 export function BankAccountsPage() {
-  const { entity, canEdit } = useEntity();
+  const { user, entity, canEdit } = useEntity();
   const queryClient = useQueryClient();
   const { data: bankAccounts = [], isLoading } = useBankAccounts(entity.id);
   const { data: accounts = [] } = useAccounts(entity.id);
@@ -107,6 +108,10 @@ export function BankAccountsPage() {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!form) return;
+    if (!form.ledger_account_id) {
+      toast.error("Selecione a conta contábil vinculada (analítica).");
+      return;
+    }
     setBusy(true);
     const parsedOpening =
       form.opening_balance.trim() === "" ? null : parseMoneyInput(form.opening_balance.trim());
@@ -115,43 +120,38 @@ export function BankAccountsPage() {
       toast.error("Saldo inicial inválido. Use formato como 1.250,35.");
       return;
     }
-    const payload = {
-      entity_id: entity.id,
-      institution_name: form.institution_name.trim(),
-      name: form.name.trim(),
-      bank_code: form.bank_code.trim() || null,
-      branch: form.branch.trim() || null,
-      account_number: form.account_number.trim() || null,
-      account_type: form.account_type,
-      currency: form.currency,
-      ledger_account_id: form.ledger_account_id,
-      opening_balance: parsedOpening === null ? null : Number(parsedOpening),
-      opening_balance_date: form.opening_balance_date === "" ? null : form.opening_balance_date,
-      color: form.color || null,
-      is_active: form.is_active,
-    };
-    const { error } = form.id
-      ? await supabase.from("bank_accounts").update(payload).eq("id", form.id)
-      : await supabase.from("bank_accounts").insert(payload);
-    setBusy(false);
-    if (error) {
+    try {
+      await saveBankAccount(entity.id, user.uid, form.id, {
+        institution_name: form.institution_name.trim(),
+        name: form.name.trim(),
+        bank_code: form.bank_code.trim() || null,
+        branch: form.branch.trim() || null,
+        account_number: form.account_number.trim() || null,
+        account_type: form.account_type,
+        currency: form.currency,
+        ledger_account_id: form.ledger_account_id,
+        opening_balance: parsedOpening === null ? null : Number(parsedOpening),
+        opening_balance_date: form.opening_balance_date === "" ? null : form.opening_balance_date,
+        color: form.color || null,
+        is_active: form.is_active,
+      });
+      toast.success(form.id ? "Conta bancária atualizada." : "Conta bancária criada.");
+      setForm(null);
+      void queryClient.invalidateQueries({ queryKey: keys.bankAccounts(entity.id) });
+    } catch (error) {
       toast.error(friendlyError(error));
-      return;
+    } finally {
+      setBusy(false);
     }
-    toast.success(form.id ? "Conta bancária atualizada." : "Conta bancária criada.");
-    setForm(null);
-    void queryClient.invalidateQueries({ queryKey: keys.bankAccounts(entity.id) });
   };
 
   const toggleActive = async (b: BankAccountRow) => {
-    const { error } = await supabase
-      .from("bank_accounts")
-      .update({ is_active: !b.is_active })
-      .eq("id", b.id);
-    if (error) toast.error(friendlyError(error));
-    else {
+    try {
+      await toggleBankAccountActive(entity.id, b.id, !b.is_active);
       void queryClient.invalidateQueries({ queryKey: keys.bankAccounts(entity.id) });
       toast.success(b.is_active ? "Conta inativada." : "Conta reativada.");
+    } catch (error) {
+      toast.error(friendlyError(error));
     }
   };
 
@@ -368,22 +368,12 @@ export function BankAccountsPage() {
               </div>
               <div className="grid gap-1.5">
                 <Label>Conta contábil vinculada (analítica) *</Label>
-                <Select
-                  required
+                <AccountCombobox
+                  accounts={analytic}
                   value={form.ledger_account_id}
                   onValueChange={(v) => setForm({ ...form, ledger_account_id: v })}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Selecione a conta contábil" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {analytic.map((a) => (
-                      <SelectItem key={a.id} value={a.id}>
-                        {a.code} · {a.description}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  placeholder="Selecione a conta contábil"
+                />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="grid gap-1.5">

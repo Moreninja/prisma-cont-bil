@@ -1,0 +1,1248 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net — default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalId(data, field) {
+      return !(field in data) || data[field] == null || isValidId(data[field]);
+    }
+
+    function isOptionalNumber(data, field) {
+      return !(field in data) || data[field] == null || data[field] is number;
+    }
+
+    function ownsEntity(entityId) {
+      let ent = get(/databases/$(database)/documents/entities/$(entityId));
+      return ent != null && ent.data.ownerId == request.auth.uid;
+    }
+
+    function ledgerAccountExists(entityId, accountId) {
+      return exists(/databases/$(database)/documents/entities/$(entityId)/chart_of_accounts/$(accountId));
+    }
+
+    function isAnalyticActiveAccount(entityId, accountId) {
+      let acc = get(/databases/$(database)/documents/entities/$(entityId)/chart_of_accounts/$(accountId));
+      return acc != null && acc.data.accountType == 'analytic' && acc.data.isActive == true;
+    }
+
+    function bankAccountExists(entityId, bankAccountId) {
+      return exists(/databases/$(database)/documents/entities/$(entityId)/bank_accounts/$(bankAccountId));
+    }
+
+    function importBatchExists(entityId, batchId) {
+      return exists(/databases/$(database)/documents/entities/$(entityId)/import_batches/$(batchId));
+    }
+
+    function categoryExists(entityId, categoryId) {
+      return exists(/databases/$(database)/documents/entities/$(entityId)/financial_categories/$(categoryId));
+    }
+
+    function financialTxnExists(entityId, txnId) {
+      return exists(/databases/$(database)/documents/entities/$(entityId)/financial_transactions/$(txnId));
+    }
+
+    function isJournalEntryDraft(entityId, entryId) {
+      let entry = get(/databases/$(database)/documents/entities/$(entityId)/journal_entries/$(entryId));
+      return entry != null && entry.data.ownerId == request.auth.uid && entry.data.status == 'draft';
+    }
+
+    // ---- Entity Validation Blueprints ----
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll(['userId', 'theme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'activeEntityId', 'theme', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isOptionalId(data, 'activeEntityId')
+        && data.theme is string
+        && data.theme.size() <= 16
+        && data.theme in ['light', 'dark', 'system']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEntity(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'functionalCurrency', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'functionalCurrency', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.functionalCurrency is string
+        && data.functionalCurrency.size() == 3
+        && data.functionalCurrency.matches('^[A-Z]{3}$')
+        && data.role is string
+        && data.role.size() <= 16
+        && data.role == 'owner'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChartAccount(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'code',
+          'description',
+          'accountType',
+          'level',
+          'nature',
+          'isActive',
+          'allowClassification',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'code',
+          'shortCode',
+          'description',
+          'accountType',
+          'parentId',
+          'level',
+          'nature',
+          'currency',
+          'isActive',
+          'allowClassification',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.code is string
+        && data.code.size() >= 1
+        && data.code.size() <= 64
+        && data.code.matches('^\\d+(\\.\\d+)*$')
+        && isOptionalString(data, 'shortCode', 32)
+        && data.description is string
+        && data.description.size() >= 1
+        && data.description.size() <= 200
+        && data.accountType is string
+        && data.accountType.size() <= 16
+        && data.accountType in ['synthetic', 'analytic']
+        && isOptionalId(data, 'parentId')
+        && data.level is int
+        && data.level >= 1
+        && data.level <= 20
+        && data.nature is int
+        && data.nature >= 1
+        && data.nature <= 5
+        && isOptionalString(data, 'currency', 3)
+        && data.isActive is bool
+        && data.allowClassification is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBankAccount(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'institutionName',
+          'name',
+          'accountType',
+          'currency',
+          'ledgerAccountId',
+          'isActive',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'institutionName',
+          'name',
+          'bankCode',
+          'branch',
+          'accountNumber',
+          'accountType',
+          'currency',
+          'ledgerAccountId',
+          'openingBalance',
+          'openingBalanceDate',
+          'color',
+          'icon',
+          'isActive',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.institutionName is string
+        && data.institutionName.size() >= 1
+        && data.institutionName.size() <= 120
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && isOptionalString(data, 'bankCode', 20)
+        && isOptionalString(data, 'branch', 20)
+        && isOptionalString(data, 'accountNumber', 40)
+        && data.accountType is string
+        && data.accountType.size() <= 20
+        && data.accountType in ['checking', 'savings', 'investment', 'payment', 'reserve', 'benefit', 'other']
+        && data.currency is string
+        && data.currency.size() == 3
+        && data.currency.matches('^[A-Z]{3}$')
+        && isValidId(data.ledgerAccountId)
+        && isOptionalNumber(data, 'openingBalance')
+        && isOptionalString(data, 'openingBalanceDate', 20)
+        && isOptionalString(data, 'color', 32)
+        && isOptionalString(data, 'icon', 32)
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidContact(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'legalName',
+          'personType',
+          'kind',
+          'isActive',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'legalName',
+          'displayName',
+          'taxId',
+          'personType',
+          'kind',
+          'defaultCategoryId',
+          'defaultReference',
+          'notes',
+          'isActive',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.legalName is string
+        && data.legalName.size() >= 1
+        && data.legalName.size() <= 160
+        && isOptionalString(data, 'displayName', 160)
+        && isOptionalString(data, 'taxId', 32)
+        && data.personType is string
+        && data.personType.size() <= 8
+        && data.personType in ['pf', 'pj']
+        && data.kind is string
+        && data.kind.size() <= 16
+        && data.kind in ['supplier', 'customer', 'both']
+        && isOptionalId(data, 'defaultCategoryId')
+        && isOptionalString(data, 'defaultReference', 160)
+        && isOptionalString(data, 'notes', 1000)
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFinancialCategory(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'name',
+          'ledgerAccountId',
+          'isActive',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'name',
+          'ledgerAccountId',
+          'isActive',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && isValidId(data.ledgerAccountId)
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidImportBatch(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'bankAccountId',
+          'fileName',
+          'fileSha256',
+          'format',
+          'parserName',
+          'currency',
+          'totalRows',
+          'importedCount',
+          'duplicateCount',
+          'ignoredCount',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'bankAccountId',
+          'fileName',
+          'fileSha256',
+          'format',
+          'parserName',
+          'detectedInstitution',
+          'periodStart',
+          'periodEnd',
+          'openingBalance',
+          'closingBalance',
+          'computedClosingBalance',
+          'balanceDiff',
+          'currency',
+          'totalRows',
+          'importedCount',
+          'duplicateCount',
+          'ignoredCount',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.bankAccountId)
+        && data.fileName is string
+        && data.fileName.size() >= 1
+        && data.fileName.size() <= 255
+        && data.fileSha256 is string
+        && data.fileSha256.size() >= 16
+        && data.fileSha256.size() <= 128
+        && data.fileSha256.matches('^[a-fA-F0-9]+$')
+        && data.format is string
+        && data.format.size() <= 8
+        && data.format in ['pdf', 'csv', 'xls', 'xlsx', 'ofx']
+        && data.parserName is string
+        && data.parserName.size() >= 1
+        && data.parserName.size() <= 64
+        && isOptionalString(data, 'detectedInstitution', 120)
+        && isOptionalString(data, 'periodStart', 20)
+        && isOptionalString(data, 'periodEnd', 20)
+        && isOptionalNumber(data, 'openingBalance')
+        && isOptionalNumber(data, 'closingBalance')
+        && isOptionalNumber(data, 'computedClosingBalance')
+        && isOptionalNumber(data, 'balanceDiff')
+        && data.currency is string
+        && data.currency.size() == 3
+        && data.currency.matches('^[A-Z]{3}$')
+        && data.totalRows is int
+        && data.totalRows >= 0
+        && data.totalRows <= 100000
+        && data.importedCount is int
+        && data.importedCount >= 0
+        && data.importedCount <= 100000
+        && data.duplicateCount is int
+        && data.duplicateCount >= 0
+        && data.duplicateCount <= 100000
+        && data.ignoredCount is int
+        && data.ignoredCount >= 0
+        && data.ignoredCount <= 100000
+        && data.status is string
+        && data.status.size() <= 16
+        && data.status in ['confirmed', 'cancelled']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBankTransaction(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'bankAccountId',
+          'batchId',
+          'txnDate',
+          'sequence',
+          'originalDescription',
+          'amount',
+          'direction',
+          'currency',
+          'dedupeHash',
+          'processingStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'bankAccountId',
+          'batchId',
+          'txnDate',
+          'sequence',
+          'originalDescription',
+          'originalHistory',
+          'complement',
+          'externalId',
+          'amount',
+          'direction',
+          'bankBalance',
+          'currency',
+          'sourceRef',
+          'dedupeHash',
+          'processingStatus',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.bankAccountId)
+        && isValidId(data.batchId)
+        && data.txnDate is string
+        && data.txnDate.size() == 10
+        && data.txnDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.sequence is int
+        && data.sequence >= 0
+        && data.sequence <= 1000000
+        && data.originalDescription is string
+        && data.originalDescription.size() >= 1
+        && data.originalDescription.size() <= 300
+        && isOptionalString(data, 'originalHistory', 200)
+        && isOptionalString(data, 'complement', 300)
+        && isOptionalString(data, 'externalId', 120)
+        && data.amount is number
+        && data.direction is string
+        && data.direction.size() <= 8
+        && data.direction in ['in', 'out']
+        && isOptionalNumber(data, 'bankBalance')
+        && data.currency is string
+        && data.currency.size() == 3
+        && data.currency.matches('^[A-Z]{3}$')
+        && isOptionalString(data, 'sourceRef', 120)
+        && data.dedupeHash is string
+        && data.dedupeHash.size() >= 8
+        && data.dedupeHash.size() <= 128
+        && data.dedupeHash.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.processingStatus is string
+        && data.processingStatus.size() <= 16
+        && data.processingStatus in ['imported', 'review', 'duplicate', 'ignored']
+        && isOptionalString(data, 'notes', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClassificationRule(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'name',
+          'priority',
+          'isActive',
+          'matchType',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'name',
+          'priority',
+          'isActive',
+          'matchType',
+          'pattern',
+          'institutionName',
+          'bankAccountId',
+          'direction',
+          'minAmount',
+          'maxAmount',
+          'setContactId',
+          'setCategoryId',
+          'setReference',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.priority is int
+        && data.priority >= 1
+        && data.priority <= 10000
+        && data.isActive is bool
+        && data.matchType is string
+        && data.matchType.size() <= 16
+        && data.matchType in ['contains', 'starts_with', 'equals']
+        && isOptionalString(data, 'pattern', 160)
+        && isOptionalString(data, 'institutionName', 120)
+        && isOptionalId(data, 'bankAccountId')
+        && (!('direction' in data) || data.direction == null || (data.direction is string && data.direction.size() <= 8 && data.direction in ['in', 'out']))
+        && isOptionalNumber(data, 'minAmount')
+        && isOptionalNumber(data, 'maxAmount')
+        && isOptionalId(data, 'setContactId')
+        && isOptionalId(data, 'setCategoryId')
+        && isOptionalString(data, 'setReference', 160)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFinancialTransaction(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'bankAccountId',
+          'txnDate',
+          'competenceDate',
+          'description',
+          'amount',
+          'currency',
+          'classificationStatus',
+          'accountingStatus',
+          'reconciliationStatus',
+          'isTransfer',
+          'hasSplits',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'bankTransactionId',
+          'bankAccountId',
+          'txnDate',
+          'competenceDate',
+          'description',
+          'contactId',
+          'categoryId',
+          'reference',
+          'amount',
+          'currency',
+          'classificationStatus',
+          'accountingStatus',
+          'reconciliationStatus',
+          'isTransfer',
+          'transferPairTxnId',
+          'journalEntryId',
+          'hasSplits',
+          'ignoreReason',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isOptionalId(data, 'bankTransactionId')
+        && isValidId(data.bankAccountId)
+        && data.txnDate is string
+        && data.txnDate.size() == 10
+        && data.txnDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.competenceDate is string
+        && data.competenceDate.size() == 10
+        && data.competenceDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.description is string
+        && data.description.size() >= 1
+        && data.description.size() <= 300
+        && isOptionalId(data, 'contactId')
+        && isOptionalId(data, 'categoryId')
+        && isOptionalString(data, 'reference', 200)
+        && data.amount is number
+        && data.currency is string
+        && data.currency.size() == 3
+        && data.currency.matches('^[A-Z]{3}$')
+        && data.classificationStatus is string
+        && data.classificationStatus.size() <= 16
+        && data.classificationStatus in ['pending', 'partial', 'classified', 'review', 'ignored']
+        && data.accountingStatus is string
+        && data.accountingStatus.size() <= 16
+        && data.accountingStatus in ['pending', 'posted']
+        && data.reconciliationStatus is string
+        && data.reconciliationStatus.size() <= 16
+        && data.reconciliationStatus in ['pending', 'reconciled']
+        && data.isTransfer is bool
+        && isOptionalId(data, 'transferPairTxnId')
+        && isOptionalId(data, 'journalEntryId')
+        && data.hasSplits is bool
+        && isOptionalString(data, 'ignoreReason', 240)
+        && (data.classificationStatus != 'ignored' || ('ignoreReason' in data && data.ignoreReason is string && data.ignoreReason.size() >= 1))
+        && isOptionalString(data, 'notes', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFinancialSplit(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'financialTransactionId',
+          'categoryId',
+          'amount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'financialTransactionId',
+          'categoryId',
+          'contactId',
+          'reference',
+          'amount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.financialTransactionId)
+        && isValidId(data.categoryId)
+        && isOptionalId(data, 'contactId')
+        && isOptionalString(data, 'reference', 160)
+        && data.amount is number
+        && data.amount > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJournalEntry(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'entryDate',
+          'description',
+          'origin',
+          'status',
+          'totalDebit',
+          'totalCredit',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'entryDate',
+          'description',
+          'origin',
+          'status',
+          'totalDebit',
+          'totalCredit',
+          'idempotencyKey',
+          'reversalOf',
+          'reversedBy',
+          'financialTransactionId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.entryDate is string
+        && data.entryDate.size() == 10
+        && data.entryDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.description is string
+        && data.description.size() >= 1
+        && data.description.size() <= 300
+        && data.origin is string
+        && data.origin.size() <= 16
+        && data.origin in ['manual', 'financial', 'transfer', 'opening', 'closing', 'adjustment', 'reversal']
+        && data.status is string
+        && data.status.size() <= 16
+        && data.status in ['draft', 'posted', 'reversed']
+        && data.totalDebit is number
+        && data.totalDebit >= 0
+        && data.totalCredit is number
+        && data.totalCredit >= 0
+        && (data.status == 'draft' || (data.totalDebit > 0 && data.totalDebit == data.totalCredit))
+        && isOptionalString(data, 'idempotencyKey', 128)
+        && isOptionalId(data, 'reversalOf')
+        && isOptionalId(data, 'reversedBy')
+        && isOptionalId(data, 'financialTransactionId')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJournalEntryLine(data, entityId) {
+      return data.keys().hasAll([
+          'entityId',
+          'ownerId',
+          'entryId',
+          'lineNo',
+          'accountId',
+          'debit',
+          'credit',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entityId',
+          'ownerId',
+          'entryId',
+          'lineNo',
+          'accountId',
+          'debit',
+          'credit',
+          'memo',
+          'contactId',
+          'currency',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.entityId)
+        && data.entityId == entityId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.entryId)
+        && data.lineNo is int
+        && data.lineNo >= 1
+        && data.lineNo <= 1000
+        && isValidId(data.accountId)
+        && data.debit is number
+        && data.debit >= 0
+        && data.credit is number
+        && data.credit >= 0
+        && ((data.debit > 0 && data.credit == 0) || (data.credit > 0 && data.debit == 0))
+        && isOptionalString(data, 'memo', 240)
+        && isOptionalId(data, 'contactId')
+        && isOptionalString(data, 'currency', 3)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Collection Rules ----
+    match /user_settings/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserSettings(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['activeEntityId', 'theme', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /entities/{entityId} {
+      allow get: if isSignedIn() && isValidId(entityId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(entityId)
+        && isValidEntity(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(entityId)
+        && isValidEntity(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'functionalCurrency', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(entityId) && existing().ownerId == request.auth.uid;
+
+      match /chart_of_accounts/{accountId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(accountId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(accountId)
+          && isValidChartAccount(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(accountId)
+          && isValidChartAccount(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['code', 'shortCode', 'description', 'level', 'currency', 'isActive', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+          )
+          && ownsEntity(entityId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(accountId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId);
+      }
+
+      match /bank_accounts/{bankAccountId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(bankAccountId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(bankAccountId)
+          && isValidBankAccount(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId)
+          && ledgerAccountExists(entityId, incoming().ledgerAccountId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(bankAccountId)
+          && isValidBankAccount(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'institutionName',
+              'name',
+              'bankCode',
+              'branch',
+              'accountNumber',
+              'accountType',
+              'currency',
+              'ledgerAccountId',
+              'openingBalance',
+              'openingBalanceDate',
+              'color',
+              'icon',
+              'isActive',
+              'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+          )
+          && ownsEntity(entityId)
+          && ledgerAccountExists(entityId, incoming().ledgerAccountId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(bankAccountId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId);
+      }
+
+      match /contacts/{contactId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(contactId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(contactId)
+          && isValidContact(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(contactId)
+          && isValidContact(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'legalName',
+              'displayName',
+              'taxId',
+              'personType',
+              'kind',
+              'defaultCategoryId',
+              'defaultReference',
+              'notes',
+              'isActive',
+              'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+          )
+          && ownsEntity(entityId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(contactId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId);
+      }
+
+      match /financial_categories/{categoryId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(categoryId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(categoryId)
+          && isValidFinancialCategory(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId)
+          && ledgerAccountExists(entityId, incoming().ledgerAccountId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(categoryId)
+          && isValidFinancialCategory(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ledgerAccountId', 'isActive', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+          )
+          && ownsEntity(entityId)
+          && ledgerAccountExists(entityId, incoming().ledgerAccountId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(categoryId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId);
+      }
+
+      match /import_batches/{batchId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(batchId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(batchId)
+          && isValidImportBatch(incoming(), entityId)
+          && incoming().status == 'confirmed'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId)
+          && bankAccountExists(entityId, incoming().bankAccountId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(batchId)
+          && isValidImportBatch(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && existing().status != 'cancelled'
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().bankAccountId == existing().bankAccountId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().status == 'cancelled'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && ownsEntity(entityId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(batchId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId);
+      }
+
+      match /bank_transactions/{transactionId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(transactionId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(transactionId)
+          && isValidBankTransaction(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId)
+          && bankAccountExists(entityId, incoming().bankAccountId)
+          && importBatchExists(entityId, incoming().batchId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(transactionId)
+          && isValidBankTransaction(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().bankAccountId == existing().bankAccountId
+          && incoming().batchId == existing().batchId
+          && incoming().txnDate == existing().txnDate
+          && incoming().amount == existing().amount
+          && incoming().direction == existing().direction
+          && incoming().dedupeHash == existing().dedupeHash
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['processingStatus', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['processingStatus', 'notes', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])
+          )
+          && ownsEntity(entityId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(transactionId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId);
+      }
+
+      match /classification_rules/{ruleId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(ruleId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(ruleId)
+          && isValidClassificationRule(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(ruleId)
+          && isValidClassificationRule(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'priority',
+              'isActive',
+              'matchType',
+              'pattern',
+              'institutionName',
+              'bankAccountId',
+              'direction',
+              'minAmount',
+              'maxAmount',
+              'setContactId',
+              'setCategoryId',
+              'setReference',
+              'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+          )
+          && ownsEntity(entityId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(ruleId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId);
+      }
+
+      match /financial_transactions/{txnId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(txnId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(txnId)
+          && isValidFinancialTransaction(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId)
+          && bankAccountExists(entityId, incoming().bankAccountId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(txnId)
+          && isValidFinancialTransaction(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().bankAccountId == existing().bankAccountId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Classify / Edit details (when not yet posted)
+            (existing().accountingStatus == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly([
+              'competenceDate',
+              'description',
+              'contactId',
+              'categoryId',
+              'reference',
+              'classificationStatus',
+              'isTransfer',
+              'transferPairTxnId',
+              'hasSplits',
+              'ignoreReason',
+              'notes',
+              'updatedAt'
+            ]))
+            // Action: Mark as posted / link journal entry
+            || (incoming().diff(existing()).affectedKeys().hasOnly([
+              'classificationStatus',
+              'accountingStatus',
+              'isTransfer',
+              'transferPairTxnId',
+              'journalEntryId',
+              'updatedAt'
+            ]))
+            // Action: Update reconciliation or notes
+            || incoming().diff(existing()).affectedKeys().hasOnly(['reconciliationStatus', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])
+          )
+          && ownsEntity(entityId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(txnId)
+          && existing().ownerId == request.auth.uid
+          && existing().accountingStatus == 'pending'
+          && ownsEntity(entityId);
+      }
+
+      match /financial_splits/{splitId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(splitId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(splitId)
+          && isValidFinancialSplit(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId)
+          && financialTxnExists(entityId, incoming().financialTransactionId)
+          && categoryExists(entityId, incoming().categoryId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(splitId)
+          && isValidFinancialSplit(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().financialTransactionId == existing().financialTransactionId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'contactId', 'reference', 'amount', 'updatedAt'])
+          && ownsEntity(entityId)
+          && categoryExists(entityId, incoming().categoryId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(splitId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId);
+      }
+
+      match /journal_entries/{entryId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(entryId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(entryId)
+          && isValidJournalEntry(incoming(), entityId)
+          && incoming().status == 'draft'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(entryId)
+          && isValidJournalEntry(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && existing().status != 'reversed'
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().origin == existing().origin
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit draft header or post balanced draft
+            (existing().status == 'draft' && incoming().status in ['draft', 'posted'] && incoming().diff(existing()).affectedKeys().hasOnly([
+              'entryDate',
+              'description',
+              'status',
+              'totalDebit',
+              'totalCredit',
+              'updatedAt'
+            ]))
+            // Action: Reverse a posted entry (terminal state)
+            || (existing().status == 'posted' && incoming().status == 'reversed' && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'reversedBy',
+              'updatedAt'
+            ]))
+          )
+          && ownsEntity(entityId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(entryId)
+          && existing().ownerId == request.auth.uid
+          && existing().status == 'draft'
+          && ownsEntity(entityId);
+      }
+
+      match /journal_entry_lines/{lineId} {
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(lineId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow create: if isVerified()
+          && isValidId(entityId)
+          && isValidId(lineId)
+          && isValidJournalEntryLine(incoming(), entityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsEntity(entityId)
+          && isJournalEntryDraft(entityId, incoming().entryId)
+          && isAnalyticActiveAccount(entityId, incoming().accountId);
+        allow update: if isVerified()
+          && isValidId(entityId)
+          && isValidId(lineId)
+          && isValidJournalEntryLine(incoming(), entityId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().entityId == existing().entityId
+          && incoming().entryId == existing().entryId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['lineNo', 'accountId', 'debit', 'credit', 'memo', 'contactId', 'currency', 'updatedAt'])
+          && ownsEntity(entityId)
+          && isJournalEntryDraft(entityId, existing().entryId)
+          && isAnalyticActiveAccount(entityId, incoming().accountId);
+        allow delete: if isVerified()
+          && isValidId(entityId)
+          && isValidId(lineId)
+          && existing().ownerId == request.auth.uid
+          && ownsEntity(entityId)
+          && isJournalEntryDraft(entityId, existing().entryId);
+      }
+    }
+  }
+}
