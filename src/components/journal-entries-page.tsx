@@ -132,6 +132,7 @@ export function JournalEntriesPage({ initialEntryId }: { initialEntryId?: string
 
   // Dialogs
   const [form, setForm] = useState<EntryFormState | null>(null);
+  const [reverseDate, setReverseDate] = useState(todayYmd());
   const [reverseTarget, setReverseTarget] = useState<JournalEntry | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<JournalEntry | null>(null);
   const [busy, setBusy] = useState(false);
@@ -473,9 +474,11 @@ export function JournalEntriesPage({ initialEntryId }: { initialEntryId?: string
         entity.id,
         user.uid,
         reverseTarget,
-        origLines,
+        allLines,
         accountById,
         financialTxns,
+        entries,
+        reverseDate,
       );
       await refreshAll();
       toast.success("Lançamento estornado com partidas inversas.");
@@ -768,18 +771,20 @@ export function JournalEntriesPage({ initialEntryId }: { initialEntryId?: string
                                 </Button>
                               </>
                             )}
-                            {canEdit && entry.status === "posted" && (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                className="h-6.5 px-2 text-[11px]"
-                                disabled={busy}
-                                onClick={() => setReverseTarget(entry)}
-                              >
-                                <RotateCcw className="mr-1 size-3" />
-                                Estornar
-                              </Button>
-                            )}
+                            {canEdit &&
+                              entry.status === "posted" &&
+                              entry.origin !== "reversal" && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-6.5 px-2 text-[11px]"
+                                  disabled={busy}
+                                  onClick={() => setReverseTarget(entry)}
+                                >
+                                  <RotateCcw className="mr-1 size-3" />
+                                  Estornar
+                                </Button>
+                              )}
                           </div>
                         </div>
 
@@ -1211,9 +1216,18 @@ export function JournalEntriesPage({ initialEntryId }: { initialEntryId?: string
             <AlertDialogDescription>
               Lançamentos contabilizados são imutáveis. O estorno criará um novo lançamento inverso
               para &ldquo;{reverseTarget?.description}&rdquo; e reabrirá eventuais movimentações
-              financeiras vinculadas para reclassificação.
+              financeiras vinculadas para reclassificação. Competência e liquidação vinculadas serão
+              estornadas juntas.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          <label>
+            Data do estorno
+            <Input
+              type="date"
+              value={reverseDate}
+              onChange={(e) => setReverseDate(e.target.value)}
+            />
+          </label>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancelar</AlertDialogCancel>
             <AlertDialogAction onClick={handleReverseEntry} disabled={busy}>

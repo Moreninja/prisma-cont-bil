@@ -1,93 +1,131 @@
 import {
-  LayoutDashboard,
-  Landmark,
+  Archive,
   ArrowLeftRight,
-  Upload,
   BookOpen,
-  Scale,
-  Table2,
+  Building2,
+  CalendarRange,
+  CreditCard,
+  Flag,
+  History,
+  Landmark,
+  LayoutDashboard,
   LineChart,
   ListTree,
-  Building2,
-  Tags,
-  Wand2,
-  Flag,
-  CalendarRange,
-  History,
+  Scale,
   Settings,
+  Table2,
+  Tags,
+  Upload,
+  Users,
+  Wand2,
   type LucideIcon,
 } from "lucide-react";
-
 export interface NavItem {
   title: string;
+  icon: LucideIcon;
+  pendingPhase?: number;
   to:
     | "/dashboard"
+    | "/pendencias"
     | "/extratos"
     | "/movimentacoes"
+    | "/classificar"
+    | "/pagar"
+    | "/receber"
+    | "/cartoes"
+    | "/fluxo"
+    | "/orcamento"
     | "/importacoes"
     | "/lancamentos"
-    | "/conciliacao"
-    | "/balancete"
-    | "/dre"
-    | "/plano-de-contas"
-    | "/contas-bancarias"
-    | "/categorias"
-    | "/regras-classificacao"
+    | "/diario"
+    | "/razao"
     | "/saldos-abertura"
     | "/periodos"
+    | "/conciliacao"
+    | "/patrimonial"
+    | "/resultado"
+    | "/balancete"
+    | "/balanco"
+    | "/dre"
+    | "/dfc"
+    | "/evolucao"
+    | "/plano-de-contas"
+    | "/contas-bancarias"
+    | "/contatos"
+    | "/categorias"
+    | "/centros"
+    | "/regras-classificacao"
+    | "/configuracoes"
     | "/historico"
-    | "/configuracoes";
-  icon: LucideIcon;
-  /** Phase in which the screen is built; absent when it already works. */
-  pendingPhase?: number;
+    | "/backup";
 }
-
 export const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
   {
-    label: "Visão Geral",
-    items: [{ title: "Dashboard", to: "/dashboard", icon: LayoutDashboard }],
+    label: "Visão geral",
+    items: [
+      { to: "/dashboard", title: "Visão geral", icon: LayoutDashboard },
+      { to: "/pendencias", title: "Pendências", icon: Flag },
+    ],
   },
   {
     label: "Financeiro",
     items: [
-      { title: "Extratos Bancários", to: "/extratos", icon: Landmark },
-      {
-        title: "Movimentações Financeiras",
-        to: "/movimentacoes",
-        icon: ArrowLeftRight,
-      },
-      { title: "Importações", to: "/importacoes", icon: Upload },
+      { to: "/extratos", title: "Extratos bancários", icon: Landmark },
+      { to: "/movimentacoes", title: "Movimentações", icon: ArrowLeftRight },
+      { to: "/classificar", title: "Classificação em lote", icon: Wand2 },
+      { to: "/pagar", title: "Contas a pagar", icon: CalendarRange },
+      { to: "/receber", title: "Contas a receber", icon: CalendarRange },
+      { to: "/cartoes", title: "Cartões de crédito", icon: CreditCard },
+      { to: "/fluxo", title: "Fluxo projetado", icon: LineChart },
+      { to: "/orcamento", title: "Orçamento", icon: Table2 },
+      { to: "/importacoes", title: "Importações", icon: Upload },
     ],
   },
   {
     label: "Contabilidade",
     items: [
-      { title: "Lançamentos Contábeis", to: "/lancamentos", icon: BookOpen },
-      { title: "Conciliação de Saldos", to: "/conciliacao", icon: Scale, pendingPhase: 4 },
-      { title: "Balancete", to: "/balancete", icon: Table2, pendingPhase: 4 },
-      { title: "DRE", to: "/dre", icon: LineChart, pendingPhase: 4 },
+      { to: "/lancamentos", title: "Lançamentos", icon: BookOpen },
+      { to: "/diario", title: "Livro Diário", icon: BookOpen },
+      { to: "/razao", title: "Razão", icon: ListTree },
+      { to: "/saldos-abertura", title: "Saldos de abertura", icon: Flag },
+      { to: "/periodos", title: "Períodos contábeis", icon: CalendarRange },
+    ],
+  },
+  {
+    label: "Conciliação",
+    items: [
+      { to: "/conciliacao", title: "Bancária", icon: Scale },
+      { to: "/patrimonial", title: "Patrimonial", icon: Scale },
+      { to: "/resultado", title: "Conferência de resultado", icon: Scale },
+    ],
+  },
+  {
+    label: "Demonstrações",
+    items: [
+      { to: "/balancete", title: "Balancete", icon: Table2 },
+      { to: "/balanco", title: "Balanço patrimonial", icon: Scale },
+      { to: "/dre", title: "DRE", icon: LineChart },
+      { to: "/dfc", title: "DFC", icon: ArrowLeftRight },
+      { to: "/evolucao", title: "Evolução patrimonial", icon: LineChart },
     ],
   },
   {
     label: "Cadastros",
     items: [
-      { title: "Plano de Contas", to: "/plano-de-contas", icon: ListTree },
-      { title: "Contas Bancárias", to: "/contas-bancarias", icon: Building2 },
-      { title: "Categorias Financeiras", to: "/categorias", icon: Tags },
-      {
-        title: "Regras de Classificação",
-        to: "/regras-classificacao",
-        icon: Wand2,
-      },
+      { to: "/plano-de-contas", title: "Plano de contas", icon: ListTree },
+      { to: "/contas-bancarias", title: "Contas bancárias", icon: Building2 },
+      { to: "/contatos", title: "Clientes e fornecedores", icon: Users },
+      { to: "/categorias", title: "Categorias", icon: Tags },
+      { to: "/centros", title: "Centros de custo", icon: Tags },
+      { to: "/regras-classificacao", title: "Regras de classificação", icon: Wand2 },
     ],
   },
   {
     label: "Configurações",
     items: [
-      { title: "Saldos de Abertura", to: "/saldos-abertura", icon: Flag, pendingPhase: 4 },
-      { title: "Períodos Contábeis", to: "/periodos", icon: CalendarRange, pendingPhase: 5 },
-      { title: "Histórico de Alterações", to: "/historico", icon: History, pendingPhase: 5 },
-      { title: "Configurações Gerais", to: "/configuracoes", icon: Settings, pendingPhase: 5 },
+      { to: "/configuracoes", title: "Parâmetros e acesso", icon: Settings },
+      { to: "/historico", title: "Histórico", icon: History },
+      { to: "/backup", title: "Backup e restauração", icon: Archive },
     ],
   },
 ];

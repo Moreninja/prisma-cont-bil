@@ -1,3 +1,5 @@
+import { useQuery } from "@tanstack/react-query";
+import { listContacts } from "@/integrations/firebase/db";
 import { useMemo, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
@@ -81,6 +83,7 @@ interface RuleFormState {
   direction: "all" | "in" | "out";
   min_amount: string;
   max_amount: string;
+  contact: string;
   set_category_id: string;
   set_reference: string;
   apply_now: boolean;
@@ -98,6 +101,7 @@ const emptyForm: RuleFormState = {
   direction: "all",
   min_amount: "",
   max_amount: "",
+  contact: "",
   set_category_id: "__none__",
   set_reference: "",
   apply_now: true,
@@ -107,6 +111,11 @@ export function ClassificationRulesPage() {
   const { user } = useAuth();
   const { entity, canEdit } = useEntity();
   const queryClient = useQueryClient();
+  const { data: contacts = [] } = useQuery({
+    queryKey: ["contacts", entity.id, user?.uid],
+    enabled: !!user,
+    queryFn: () => listContacts(entity.id, user!.uid),
+  });
 
   const { data: rules = [], isLoading } = useClassificationRules(entity.id);
   const { data: financialTxns = [] } = useFinancialTransactions(entity.id);
@@ -211,7 +220,7 @@ export function ClassificationRulesPage() {
       direction,
       min_amount: minParsed !== null ? Number(minParsed) : null,
       max_amount: maxParsed !== null ? Number(maxParsed) : null,
-      set_contact_id: null,
+      set_contact_id: form.contact || null,
       set_category_id: form.set_category_id === "__none__" ? "probe_cat" : form.set_category_id,
       set_reference: form.set_reference.trim() || null,
     };
@@ -268,6 +277,7 @@ export function ClassificationRulesPage() {
       direction: rule.direction ?? "all",
       min_amount: rule.min_amount !== null ? String(rule.min_amount).replace(".", ",") : "",
       max_amount: rule.max_amount !== null ? String(rule.max_amount).replace(".", ",") : "",
+      contact: rule.set_contact_id ?? "",
       set_category_id: rule.set_category_id ?? "__none__",
       set_reference: rule.set_reference ?? "",
       apply_now: false,
@@ -389,7 +399,7 @@ export function ClassificationRulesPage() {
         direction,
         min_amount: minNum,
         max_amount: maxNum,
-        set_contact_id: null,
+        set_contact_id: form.contact || null,
         set_category_id: setCategoryId,
         set_reference: setReference,
       });
@@ -408,7 +418,7 @@ export function ClassificationRulesPage() {
           direction,
           min_amount: minNum,
           max_amount: maxNum,
-          set_contact_id: null,
+          set_contact_id: form.contact || null,
           set_category_id: setCategoryId,
           set_reference: setReference,
         };
@@ -431,11 +441,23 @@ export function ClassificationRulesPage() {
           const bank = bankById.get(txn.bank_account_id) ?? null;
           if (!matchesClassificationRule(probeRule, txn, bank)) continue;
           const nextCat = txn.category_id ?? setCategoryId;
-          const nextRef = txn.reference ?? setReference;
-          if (nextCat === txn.category_id && nextRef === txn.reference) continue;
+          const nextContact = txn.contact_id || form.contact || null;
+          const nextRef =
+            txn.reference ??
+            setReference?.replaceAll(
+              "MM/AAAA",
+              txn.competence_date.slice(5, 7) + "/" + txn.competence_date.slice(0, 4),
+            ) ??
+            null;
+          if (
+            nextCat === txn.category_id &&
+            nextRef === txn.reference &&
+            nextContact === txn.contact_id
+          )
+            continue;
           updates.push({
             txnId: txn.id,
-            contactId: null,
+            contactId: nextContact,
             categoryId: nextCat,
             reference: nextRef,
             classificationStatus: nextCat
@@ -526,9 +548,21 @@ export function ClassificationRulesPage() {
         if (!matched) continue;
 
         const nextCategoryId = txn.category_id ?? matched.set_category_id;
-        const nextRef = txn.reference ?? matched.set_reference;
+        const nextContact = txn.contact_id ?? matched.set_contact_id;
+        const nextRef =
+          txn.reference ??
+          matched.set_reference?.replaceAll(
+            "MM/AAAA",
+            txn.competence_date.slice(5, 7) + "/" + txn.competence_date.slice(0, 4),
+          ) ??
+          null;
 
-        if (nextCategoryId === txn.category_id && nextRef === txn.reference) continue;
+        if (
+          nextCategoryId === txn.category_id &&
+          nextRef === txn.reference &&
+          nextContact === txn.contact_id
+        )
+          continue;
 
         const nextStatus = nextCategoryId
           ? "classified"
@@ -538,7 +572,7 @@ export function ClassificationRulesPage() {
 
         updates.push({
           txnId: txn.id,
-          contactId: null,
+          contactId: nextContact,
           categoryId: nextCategoryId,
           reference: nextRef,
           classificationStatus: nextStatus,
@@ -942,12 +976,25 @@ export function ClassificationRulesPage() {
                     </Select>
                   </div>
                   <div className="space-y-1.5">
+                    <Label>Contato padrão</Label>
+                    <select
+                      className="w-full rounded border p-2 text-sm"
+                      value={form.contact}
+                      onChange={(e) => setForm({ ...form, contact: e.target.value })}
+                    >
+                      <option value="">Sem contato</option>
+                      {contacts.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.legal_name}
+                        </option>
+                      ))}
+                    </select>
                     <Label htmlFor="rule-ref">Referência padrão (opcional)</Label>
                     <Input
                       id="rule-ref"
                       value={form.set_reference}
                       onChange={(e) => setForm({ ...form, set_reference: e.target.value })}
-                      placeholder="Ex.: Tarifa mensal"
+                      placeholder="Ex.: Energia MM/AAAA"
                     />
                   </div>
                 </div>

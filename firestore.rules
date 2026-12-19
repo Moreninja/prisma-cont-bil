@@ -45,6 +45,23 @@ service cloud.firestore {
       return ent != null && ent.data.ownerId == request.auth.uid;
     }
 
+    function hasReportAccess(entityId) {
+      let grant = get(/databases/$(database)/documents/entities/$(entityId)/controls/$("access_" + request.auth.uid));
+      return grant != null && grant.data.kind == 'access' && grant.data.data.enabled == 'yes'
+        && grant.data.data.uid == request.auth.uid && grant.data.ownerId == get(/databases/$(database)/documents/entities/$(entityId)).data.ownerId;
+    }
+
+    function periodOpen(entityId, date) {
+      let period = get(/databases/$(database)/documents/entities/$(entityId)/controls/period);
+      return period == null || date > period.data.date;
+    }
+
+    function newJournal(entityId, entryId) {
+      let path = /databases/$(database)/documents/entities/$(entityId)/journal_entries/$(entryId);
+      return !exists(path) && getAfter(path).data.ownerId == request.auth.uid
+        && getAfter(path).data.createdAt == request.time;
+    }
+
     function ledgerAccountExists(entityId, accountId) {
       return exists(/databases/$(database)/documents/entities/$(entityId)/chart_of_accounts/$(accountId));
     }
@@ -72,7 +89,7 @@ service cloud.firestore {
 
     function isJournalEntryDraft(entityId, entryId) {
       let entry = get(/databases/$(database)/documents/entities/$(entityId)/journal_entries/$(entryId));
-      return entry != null && entry.data.ownerId == request.auth.uid && entry.data.status == 'draft';
+      return entry != null && entry.data.ownerId == request.auth.uid && entry.data.status == 'draft' && periodOpen(entityId,entry.data.entryDate);
     }
 
     // ---- Entity Validation Blueprints ----
@@ -393,7 +410,7 @@ service cloud.firestore {
         && data.ignoredCount <= 100000
         && data.status is string
         && data.status.size() <= 16
-        && data.status in ['confirmed', 'cancelled']
+        && data.status in ['confirmed', 'cancelled','processing','failed','deleting']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -426,6 +443,7 @@ service cloud.firestore {
           'originalHistory',
           'complement',
           'externalId',
+          'amountCents',
           'amount',
           'direction',
           'bankBalance',
@@ -455,6 +473,7 @@ service cloud.firestore {
         && isOptionalString(data, 'originalHistory', 200)
         && isOptionalString(data, 'complement', 300)
         && isOptionalString(data, 'externalId', 120)
+        && (!('amountCents' in data) || (data.amountCents is int && data.amount == data.amountCents / 100.0))
         && data.amount is number
         && data.direction is string
         && data.direction.size() <= 8
@@ -562,6 +581,7 @@ service cloud.firestore {
           'contactId',
           'categoryId',
           'reference',
+          'amountCents',
           'amount',
           'currency',
           'classificationStatus',
@@ -594,6 +614,7 @@ service cloud.firestore {
         && isOptionalId(data, 'contactId')
         && isOptionalId(data, 'categoryId')
         && isOptionalString(data, 'reference', 200)
+        && (!('amountCents' in data) || (data.amountCents is int && data.amount == data.amountCents / 100.0))
         && data.amount is number
         && data.currency is string
         && data.currency.size() == 3
@@ -635,6 +656,7 @@ service cloud.firestore {
           'categoryId',
           'contactId',
           'reference',
+          'amountCents',
           'amount',
           'createdAt',
           'updatedAt'
@@ -647,6 +669,7 @@ service cloud.firestore {
         && isValidId(data.categoryId)
         && isOptionalId(data, 'contactId')
         && isOptionalString(data, 'reference', 160)
+        && (!('amountCents' in data) || (data.amountCents is int && data.amount == data.amountCents / 100.0))
         && data.amount is number
         && data.amount > 0
         && data.createdAt is timestamp
@@ -729,7 +752,9 @@ service cloud.firestore {
           'entryId',
           'lineNo',
           'accountId',
+          'debitCents',
           'debit',
+          'creditCents',
           'credit',
           'memo',
           'contactId',
@@ -746,8 +771,10 @@ service cloud.firestore {
         && data.lineNo >= 1
         && data.lineNo <= 1000
         && isValidId(data.accountId)
+        && (!('debitCents' in data) || (data.debitCents is int && data.debit == data.debitCents / 100.0))
         && data.debit is number
         && data.debit >= 0
+        && (!('creditCents' in data) || (data.creditCents is int && data.credit == data.creditCents / 100.0))
         && data.credit is number
         && data.credit >= 0
         && ((data.debit > 0 && data.credit == 0) || (data.credit > 0 && data.debit == 0))
@@ -798,7 +825,25 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'functionalCurrency', 'updatedAt']);
       allow delete: if isVerified() && isValidId(entityId) && existing().ownerId == request.auth.uid;
 
+      match /controls/{controlId} {
+        allow get: if isVerified() && controlId == 'access_' + request.auth.uid && hasReportAccess(entityId);
+        allow get, list: if isSignedIn() && ownsEntity(entityId);
+        allow create, update: if isVerified() && ownsEntity(entityId) && isValidId(controlId)
+          && incoming().keys().hasOnly(['entityId','ownerId','kind','date','amount','name','data','updatedAt'])
+          && incoming().entityId == entityId && incoming().ownerId == request.auth.uid
+          && incoming().updatedAt == request.time && incoming().kind is string
+          && incoming().name is string && incoming().name.size() <= 500
+          && incoming().amount is int && incoming().date is string
+          && incoming().data is map && incoming().data.size() <= 1000
+          && (resource == null || (existing().kind != 'log' && existing().kind == incoming().kind))
+          && (controlId != 'period' || (incoming().kind == 'period' && (incoming().date == '' || incoming().date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))))
+          && (!(incoming().kind in ['title','match','budget','purchase','payment']) ||
+            (periodOpen(entityId,incoming().date) && (resource == null || periodOpen(entityId,existing().date))));
+        allow delete: if false;
+      }
+
       match /chart_of_accounts/{accountId} {
+        allow list: if isVerified() && hasReportAccess(entityId);
         allow get: if isSignedIn() && isValidId(entityId) && isValidId(accountId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow create: if isVerified()
@@ -953,13 +998,13 @@ service cloud.firestore {
       }
 
       match /import_batches/{batchId} {
-        allow get: if isSignedIn() && isValidId(entityId) && isValidId(batchId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(batchId) && ownsEntity(entityId);
         allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow create: if isVerified()
           && isValidId(entityId)
           && isValidId(batchId)
           && isValidImportBatch(incoming(), entityId)
-          && incoming().status == 'confirmed'
+          && incoming().status == 'processing'
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && ownsEntity(entityId)
@@ -975,8 +1020,8 @@ service cloud.firestore {
           && incoming().bankAccountId == existing().bankAccountId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().status == 'cancelled'
-          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && (incoming().status in ['deleting','cancelled'] || (existing().status in ['processing','failed'] && incoming().status in ['processing','failed','confirmed']))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status','importedCount','updatedAt'])
           && ownsEntity(entityId);
         allow delete: if isVerified()
           && isValidId(entityId)
@@ -992,6 +1037,7 @@ service cloud.firestore {
           && isValidId(entityId)
           && isValidId(transactionId)
           && isValidBankTransaction(incoming(), entityId)
+          && periodOpen(entityId,incoming().txnDate)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && ownsEntity(entityId)
@@ -1001,6 +1047,7 @@ service cloud.firestore {
           && isValidId(entityId)
           && isValidId(transactionId)
           && isValidBankTransaction(incoming(), entityId)
+          && periodOpen(entityId,incoming().txnDate)
           && existing().ownerId == request.auth.uid
           && incoming().ownerId == existing().ownerId
           && incoming().entityId == existing().entityId
@@ -1021,6 +1068,8 @@ service cloud.firestore {
         allow delete: if isVerified()
           && isValidId(entityId)
           && isValidId(transactionId)
+          && periodOpen(entityId,existing().txnDate)
+          && !exists(/databases/$(database)/documents/entities/$(entityId)/financial_transactions/$("ft_" + transactionId))
           && existing().ownerId == request.auth.uid
           && ownsEntity(entityId);
       }
@@ -1077,7 +1126,11 @@ service cloud.firestore {
         allow create: if isVerified()
           && isValidId(entityId)
           && isValidId(txnId)
+          && (incoming().bankTransactionId == null || (txnId == "ft_" + incoming().bankTransactionId
+            && get(/databases/$(database)/documents/entities/$(entityId)/import_batches/$(get(/databases/$(database)/documents/entities/$(entityId)/bank_transactions/$(incoming().bankTransactionId)).data.batchId)).data.status == 'confirmed' ))
           && isValidFinancialTransaction(incoming(), entityId)
+          && periodOpen(entityId,incoming().competenceDate)
+          && periodOpen(entityId,incoming().txnDate)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && ownsEntity(entityId)
@@ -1085,7 +1138,10 @@ service cloud.firestore {
         allow update: if isVerified()
           && isValidId(entityId)
           && isValidId(txnId)
+          && periodOpen(entityId,existing().competenceDate)
           && isValidFinancialTransaction(incoming(), entityId)
+          && periodOpen(entityId,incoming().competenceDate)
+          && periodOpen(entityId,incoming().txnDate)
           && existing().ownerId == request.auth.uid
           && incoming().ownerId == existing().ownerId
           && incoming().entityId == existing().entityId
@@ -1127,6 +1183,9 @@ service cloud.firestore {
           && isValidId(txnId)
           && existing().ownerId == request.auth.uid
           && existing().accountingStatus == 'pending'
+          && existing().reconciliationStatus != 'reconciled'
+          && !exists(/databases/$(database)/documents/entities/$(entityId)/controls/$("paid_" + txnId))
+          && periodOpen(entityId,existing().txnDate) && periodOpen(entityId,existing().competenceDate)
           && ownsEntity(entityId);
       }
 
@@ -1163,13 +1222,15 @@ service cloud.firestore {
       }
 
       match /journal_entries/{entryId} {
+        allow list: if isVerified() && hasReportAccess(entityId);
         allow get: if isSignedIn() && isValidId(entityId) && isValidId(entryId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow create: if isVerified()
           && isValidId(entityId)
           && isValidId(entryId)
           && isValidJournalEntry(incoming(), entityId)
-          && incoming().status == 'draft'
+          && incoming().status in ['draft','posted']
+          && periodOpen(entityId,incoming().entryDate)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && ownsEntity(entityId);
@@ -1179,6 +1240,7 @@ service cloud.firestore {
           && isValidJournalEntry(incoming(), entityId)
           && existing().ownerId == request.auth.uid
           && existing().status != 'reversed'
+          && (existing().status == 'posted' || (periodOpen(entityId,existing().entryDate) && periodOpen(entityId,incoming().entryDate)))
           && incoming().ownerId == existing().ownerId
           && incoming().entityId == existing().entityId
           && incoming().origin == existing().origin
@@ -1207,10 +1269,12 @@ service cloud.firestore {
           && isValidId(entryId)
           && existing().ownerId == request.auth.uid
           && existing().status == 'draft'
+          && periodOpen(entityId,existing().entryDate)
           && ownsEntity(entityId);
       }
 
       match /journal_entry_lines/{lineId} {
+        allow list: if isVerified() && hasReportAccess(entityId);
         allow get: if isSignedIn() && isValidId(entityId) && isValidId(lineId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow create: if isVerified()
@@ -1220,7 +1284,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && ownsEntity(entityId)
-          && isJournalEntryDraft(entityId, incoming().entryId)
+          && (isJournalEntryDraft(entityId, incoming().entryId) || newJournal(entityId, incoming().entryId))
           && isAnalyticActiveAccount(entityId, incoming().accountId);
         allow update: if isVerified()
           && isValidId(entityId)

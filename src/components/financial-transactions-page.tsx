@@ -1,3 +1,4 @@
+import { InlineReferenceInput } from "./inline-reference-input";
 import { useMemo, useState, type FormEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
@@ -114,49 +115,6 @@ const CLASS_STATUS_META: Record<
   review: { label: "Revisar", variant: "destructive" },
   ignored: { label: "Ignorada", variant: "secondary" },
 };
-
-interface InlineReferenceInputProps {
-  value: string;
-  disabled: boolean;
-  onCommit: (next: string) => void;
-}
-
-function InlineReferenceInput({ value, disabled, onCommit }: InlineReferenceInputProps) {
-  const [draft, setDraft] = useState(value);
-  const [focused, setFocused] = useState(false);
-
-  const displayed = focused ? draft : value;
-
-  return (
-    <Input
-      value={displayed}
-      disabled={disabled}
-      placeholder="Referência..."
-      className="h-8 text-xs min-w-[130px]"
-      onFocus={() => {
-        setDraft(value);
-        setFocused(true);
-      }}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => {
-        setFocused(false);
-        const trimmed = draft.trim();
-        if (trimmed !== value.trim()) {
-          onCommit(trimmed);
-        }
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          e.currentTarget.blur();
-        } else if (e.key === "Escape") {
-          setDraft(value);
-          setFocused(false);
-          e.currentTarget.blur();
-        }
-      }}
-    />
-  );
-}
 
 interface ManualTxnForm {
   bank_account_id: string;
@@ -286,7 +244,12 @@ export function FinancialTransactionsPage() {
     const linkedIds = new Set(
       txns.map((t) => t.bank_transaction_id).filter((id): id is string => Boolean(id)),
     );
-    return bankTxns.filter((b) => b.processing_status !== "ignored" && !linkedIds.has(b.id)).length;
+    return bankTxns.filter(
+      (b) =>
+        b.processing_status !== "ignored" &&
+        b.processing_status !== "duplicate" &&
+        !linkedIds.has(b.id),
+    ).length;
   }, [bankTxns, txns]);
 
   const transferPairs = useMemo(() => detectTransferPairs(txns), [txns]);
@@ -444,13 +407,24 @@ export function FinancialTransactionsPage() {
         if (!matched) continue;
 
         const nextCat = txn.category_id ?? matched.set_category_id;
-        const nextRef = txn.reference ?? matched.set_reference;
-        if (nextCat === txn.category_id && nextRef === txn.reference) {
+        const nextContact = txn.contact_id ?? matched.set_contact_id;
+        const nextRef =
+          txn.reference ??
+          matched.set_reference?.replaceAll(
+            "MM/AAAA",
+            txn.competence_date.slice(5, 7) + "/" + txn.competence_date.slice(0, 4),
+          ) ??
+          null;
+        if (
+          nextCat === txn.category_id &&
+          nextRef === txn.reference &&
+          nextContact === txn.contact_id
+        ) {
           continue;
         }
         updates.push({
           txnId: txn.id,
-          contactId: null,
+          contactId: nextContact,
           categoryId: nextCat,
           reference: nextRef,
           classificationStatus: nextCat
@@ -655,7 +629,7 @@ export function FinancialTransactionsPage() {
           }
           updates.push({
             txnId: t.id,
-            contactId: null,
+            contactId: t.contact_id,
             categoryId: quickRule.category_id,
             reference: t.reference,
             classificationStatus: "classified",
@@ -2022,7 +1996,10 @@ export function FinancialTransactionsPage() {
                       setManualForm({
                         ...manualForm,
                         txn_date: e.target.value,
-                        competence_date: manualForm.competence_date || e.target.value,
+                        competence_date:
+                          manualForm.competence_date === manualForm.txn_date
+                            ? e.target.value
+                            : manualForm.competence_date || e.target.value,
                       })
                     }
                     required
