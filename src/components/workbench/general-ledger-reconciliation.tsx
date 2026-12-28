@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Info,
   Landmark,
   Loader2,
   Lock,
@@ -21,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { financeiroKeys } from "@/hooks/use-financeiro";
 import {
   fetchGeneralReconciliationSnapshot,
   type GeneralReconciliationSnapshot,
@@ -30,13 +32,15 @@ import {
   runInternalAccountReconciliation,
   undoInternalAccountReconciliation,
 } from "@/integrations/firebase/internal-reconciliation";
+import type { MonthlyAggregatesSnapshot } from "@/integrations/firebase/monthly-aggregates";
 import { compareCodes } from "@/lib/accounts";
 import { iso, month } from "@/lib/books";
-import { formatDate } from "@/lib/format";
+import { formatDate, formatDecimal } from "@/lib/format";
 import {
   buildGeneralReconciliationCuts,
   buildSameDaySuggestionsForVisibleRows,
   filterGeneralReconciliationRows,
+  formatDcCents,
   formatMovementDcCents,
   pruneSelectedIdsToVisibleRows,
   readSavedGeneralSelection,
@@ -133,14 +137,19 @@ export function GeneralLedgerReconciliation({
       activeSelection?.end ?? "",
       activeSelection?.accountId ?? "",
     ],
-    queryFn: () =>
-      snapshotLoader({
+    queryFn: () => {
+      const cachedAggregates = queryClient.getQueryData<MonthlyAggregatesSnapshot>(
+        financeiroKeys.monthlyAggregates(x.e),
+      );
+      return snapshotLoader({
         uid: x.u,
         entityId: x.e,
         start: activeSelection!.start,
         end: activeSelection!.end,
         analyticAccountIds: targetAnalyticIds,
-      }),
+        cachedAggregates: cachedAggregates ?? null,
+      });
+    },
     enabled: stage === "view" && Boolean(activeSelection) && targetAnalyticIds.length > 0,
     staleTime: Infinity,
     gcTime: 30 * 60 * 1000,
@@ -166,6 +175,7 @@ export function GeneralLedgerReconciliation({
       accounts: x.accounts,
       periodEntries: snapshotQuery.data.entries,
       periodLines: snapshotQuery.data.lines,
+      openingCentsByAccountId: snapshotQuery.data.openingCentsByAccountId,
       controls: x.items,
       start: activeSelection.start,
       end: activeSelection.end,
@@ -182,6 +192,8 @@ export function GeneralLedgerReconciliation({
     }
     return map;
   }, [builtView, statusFilter, search]);
+
+  const isFilterActive = statusFilter !== "all" || search.trim().length > 0;
 
   // Prune any checked line that becomes hidden (filter/search) or reconciled — hidden items can never be matched
   useEffect(() => {
@@ -456,7 +468,7 @@ export function GeneralLedgerReconciliation({
     );
   }
 
-  // ---- STAGE 2: Reconciliation-ONLY Screen (NO ledger, NO balances, NO split D×C panels) ----
+  // ---- STAGE 2: Ledger-Style Reconciliation Screen (6 Columns + SALDO ANTERIOR + 4 Cut Totals) ----
   const selectedAccount =
     builtView?.selectedAccount ?? x.accountById.get(activeSelection?.accountId ?? "") ?? null;
 
@@ -564,8 +576,8 @@ export function GeneralLedgerReconciliation({
             {builtView && builtView.isSynthetic && builtView.emptyAnalyticCount > 0 && (
               <p className="text-xs text-muted-foreground">
                 {builtView.emptyAnalyticCount === 1
-                  ? "1 conta analítica sem lançamentos no período."
-                  : `${builtView.emptyAnalyticCount} contas analíticas sem lançamentos no período.`}
+                  ? "1 conta analítica zerada e sem lançamentos no período."
+                  : `${builtView.emptyAnalyticCount} contas analíticas zeradas e sem lançamentos no período.`}
               </p>
             )}
           </div>
@@ -590,12 +602,12 @@ export function GeneralLedgerReconciliation({
         <Card className="border-border/80 bg-card shadow-xs">
           <CardContent className="space-y-3 py-10 text-center">
             <p className="text-sm font-medium text-foreground">
-              Nenhum lançamento elegível no período selecionado.
+              Nenhum saldo anterior ou lançamento no período selecionado.
             </p>
             <p className="text-xs text-muted-foreground">
               {builtView?.isSynthetic
-                ? "Nenhuma conta analítica filha desta sintética possui lançamentos contabilizados no período informado."
-                : "Esta conta não possui lançamentos contabilizados elegíveis no período informado."}
+                ? "Todas as contas analíticas filhas desta sintética estão zeradas e sem movimentos no período informado."
+                : "Esta conta está zerada e sem movimentos no período informado."}
             </p>
             <div>
               <Button type="button" variant="outline" size="sm" onClick={handleBackToSelection}>
@@ -610,7 +622,9 @@ export function GeneralLedgerReconciliation({
             <GeneralReconciliationCutSection
               key={cut.account.id}
               cut={cut}
+              periodStart={activeSelection?.start ?? ""}
               visibleRows={visibleRowsByCutId.get(cut.account.id) ?? []}
+              isFilterActive={isFilterActive}
               selectedIds={selectedByCut[cut.account.id] ?? []}
               usedLineIds={collectActiveInternalMatchedLineIds(x.items, cut.account.id)}
               closedUntil={closedUntil}
@@ -649,7 +663,9 @@ export function GeneralLedgerReconciliation({
 
 interface CutSectionProps {
   cut: GeneralReconciliationCut;
+  periodStart: string;
   visibleRows: GeneralReconciliationRow[];
+  isFilterActive: boolean;
   selectedIds: readonly string[];
   usedLineIds: ReadonlySet<string>;
   closedUntil: string;
@@ -665,7 +681,9 @@ interface CutSectionProps {
 
 function GeneralReconciliationCutSection({
   cut,
+  periodStart,
   visibleRows,
+  isFilterActive,
   selectedIds,
   usedLineIds,
   closedUntil,
@@ -713,7 +731,7 @@ function GeneralReconciliationCutSection({
       aria-label={`Corte da conta ${cut.account.code} ${cut.account.description}`}
       className="overflow-hidden rounded-xl border border-border/80 bg-card shadow-xs"
     >
-      {/* Analytic Cut Header (counts only — zero balances) */}
+      {/* Analytic Cut Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/25 px-4 py-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="font-mono text-xs font-semibold text-foreground">
@@ -730,6 +748,45 @@ function GeneralReconciliationCutSection({
           <span className="font-mono tabular-nums">{cut.counts.pending} pendente(s)</span>
         </div>
       </div>
+
+      {/* 4A — Compact 4-Totalizer Strip per Analytic Cut (full period: Saldo anterior + Débitos - Créditos = Saldo atual) */}
+      <div className="grid grid-cols-2 divide-x divide-y divide-border/60 border-b border-border/70 bg-card sm:grid-cols-4 sm:divide-y-0">
+        <div className="px-4 py-2.5">
+          <div className="text-[11px] font-medium text-muted-foreground">Saldo anterior</div>
+          <div className="mt-0.5 font-mono text-xs font-semibold text-foreground tabular-nums">
+            {formatDcCents(cut.openingCents)}
+          </div>
+        </div>
+        <div className="px-4 py-2.5">
+          <div className="text-[11px] font-medium text-muted-foreground">Débitos</div>
+          <div className="mt-0.5 font-mono text-xs font-semibold text-foreground tabular-nums">
+            {formatDecimal(cut.periodDebitCents / 100)}
+          </div>
+        </div>
+        <div className="px-4 py-2.5">
+          <div className="text-[11px] font-medium text-muted-foreground">Créditos</div>
+          <div className="mt-0.5 font-mono text-xs font-semibold text-foreground tabular-nums">
+            {formatDecimal(cut.periodCreditCents / 100)}
+          </div>
+        </div>
+        <div className="px-4 py-2.5">
+          <div className="text-[11px] font-medium text-muted-foreground">Saldo atual</div>
+          <div className="mt-0.5 font-mono text-xs font-semibold text-foreground tabular-nums">
+            {formatDcCents(cut.closingCents)}
+          </div>
+        </div>
+      </div>
+
+      {/* 2A — Subtle Active Filter Notice (full-period balances/totals preserved) */}
+      {isFilterActive && cut.rows.length > 0 && (
+        <div className="flex items-center gap-2 border-b border-border/60 bg-muted/30 px-4 py-1.5 text-[11px] text-muted-foreground">
+          <Info className="size-3.5 shrink-0" />
+          <span>
+            Filtro ativo: exibindo {visibleRows.length} de {cut.rows.length} lançamentos; saldos e
+            totais refletem o período completo.
+          </span>
+        </div>
+      )}
 
       {/* Same-Day 1:1 Suggestions Banner (only for currently visible pending open-period pairs) */}
       {sameDaySuggestions.length > 0 && (
@@ -849,7 +906,7 @@ function GeneralReconciliationCutSection({
         </div>
       )}
 
-      {/* Exact 5-Column Single Chronological Table */}
+      {/* Exact 6-Column Single Chronological Ledger Table (no extra footer closing row — 4A) */}
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-xs">
           <thead>
@@ -869,14 +926,35 @@ function GeneralReconciliationCutSection({
               <th scope="col" className="w-36 px-3 py-2 text-right">
                 Valor D/C
               </th>
+              <th scope="col" className="w-36 px-3 py-2 text-right">
+                Saldo D/C
+              </th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
+            {/* First Row: ALWAYS SALDO ANTERIOR (no checkbox, always visible even under active filter — 2A) */}
+            <tr className="bg-muted/25 font-medium">
+              <td className="px-3 py-2 align-middle text-muted-foreground">—</td>
+              <td className="px-3 py-2 align-middle font-mono text-muted-foreground tabular-nums">
+                {periodStart ? formatDate(periodStart) : "—"}
+              </td>
+              <td className="px-3 py-2 align-middle font-semibold tracking-wide text-foreground uppercase">
+                SALDO ANTERIOR
+              </td>
+              <td className="px-3 py-2 align-middle text-muted-foreground">—</td>
+              <td className="px-3 py-2 text-right align-middle font-mono text-muted-foreground tabular-nums">
+                —
+              </td>
+              <td className="px-3 py-2 text-right align-middle font-mono font-semibold text-foreground tabular-nums">
+                {formatDcCents(cut.openingCents)}
+              </td>
+            </tr>
+
             {visibleRows.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-xs text-muted-foreground">
+                <td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">
                   {cut.rows.length === 0
-                    ? "Nenhum lançamento elegível neste período."
+                    ? "Nenhum movimento no período."
                     : "Nenhum lançamento neste corte corresponde ao filtro ativo."}
                 </td>
               </tr>
@@ -927,12 +1005,24 @@ function GeneralReconciliationCutSection({
                           <Landmark className="size-3.5 shrink-0" />
                           Conciliado (Bancária)
                         </span>
+                      ) : row.reconciliationStatus === "readonly" ? (
+                        <span
+                          className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
+                          title="Lançamento contábil especial exibido somente leitura para fechamento do saldo"
+                        >
+                          <Lock className="size-3 shrink-0" />
+                          {row.entryOrigin === "closing"
+                            ? "Encerramento"
+                            : row.entryOrigin === "opening"
+                              ? "Abertura"
+                              : "Somente leitura"}
+                        </span>
                       ) : row.isClosedPeriod ? (
                         <span
                           className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
                           title={`Período fechado até ${formatDate(closedUntil)}`}
                         >
-                          <Lock className="size-3 shrink-0" />
+                          <Lock className="size-3.5 shrink-0" />
                           Período fechado
                         </span>
                       ) : (
@@ -975,6 +1065,11 @@ function GeneralReconciliationCutSection({
                       }`}
                     >
                       {formatMovementDcCents(row.amountCents, row.side)}
+                    </td>
+
+                    {/* Column 6: Saldo D/C (true full-period running balance) */}
+                    <td className="px-3 py-2 text-right align-middle font-mono font-medium text-foreground tabular-nums">
+                      {formatDcCents(row.runningBalanceCents)}
                     </td>
                   </tr>
                 );

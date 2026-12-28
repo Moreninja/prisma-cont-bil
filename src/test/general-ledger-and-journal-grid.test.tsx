@@ -13,6 +13,7 @@ import {
   buildGeneralReconciliationCuts,
   buildSameDaySuggestionsForVisibleRows,
   filterGeneralReconciliationRows,
+  formatDcCents,
   formatMovementDcCents,
   pruneSelectedIdsToVisibleRows,
   readSavedGeneralSelection,
@@ -20,6 +21,11 @@ import {
   validateGeneralReconciliationSelection,
   writeSavedGeneralSelection,
 } from "@/lib/general-ledger-reconciliation";
+import {
+  computeGeneralReconciliationSnapshotFromRecords,
+  computeOpeningCentsFromAggregates,
+} from "@/integrations/firebase/general-reconciliation-snapshot";
+import { buildMonthlyAggregatesFromLedger } from "@/lib/monthly-aggregates";
 import { suggestExactOneToOneInternalMatches } from "@/lib/internal-reconciliation";
 import { GeneralLedgerReconciliation } from "@/components/workbench/general-ledger-reconciliation";
 import { AGGREGATE_PAGES, PAGE_DATASETS, type Books } from "@/components/workbench/model";
@@ -138,6 +144,13 @@ const ACCOUNTS: AccountRecord[] = [
     nature: 1,
   }),
   makeAccount({
+    id: "acc_parada",
+    code: "1.1.1.04",
+    description: "Conta Parada Com Saldo",
+    parent_id: "acc_syn_1",
+    nature: 1,
+  }),
+  makeAccount({
     id: "acc_receita",
     code: "3.1.1.01",
     description: "Receita de Serviços",
@@ -182,10 +195,10 @@ vi.mock("@/integrations/firebase/internal-reconciliation", () => ({
 }));
 
 // =========================================================================
-// ITEM 1 — Conciliação Geral (Tela 1 Seleção -> Tela 2 Só Conciliação)
+// ITEM 1 — Conciliação Geral igual ao print do razão (1A, 2A, 3A, 4A)
 // =========================================================================
 
-describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 3 opções + mesmo dia)", () => {
+describe("Item 1: Conciliação Geral — saldo anterior, saldo correndo D/C, cortes 1A/2A/3A/4A e conciliação", () => {
   it("validates selection period dates, required account, and synthetic descendants cleanly", () => {
     expect(
       validateGeneralReconciliationSelection(
@@ -225,18 +238,173 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
     ).toEqual({ valid: true, error: null });
   });
 
-  it("builds independent cuts per analytic with movement (2A), ascending chronological order (3A), read-only bank status (4A), 3-option filter, and same-day suggestions only", () => {
+  it("computes canonical opening balances identically between mirror path and monthly-aggregates + partial-month fallback", () => {
+    const allEntries: JournalEntryRecord[] = [
+      // Prior month (Dec 2025): +300 D on acc_caixa, -150 C on acc_parada
+      makeEntry({
+        id: "e_dec",
+        entry_date: "2025-12-20",
+        description: "Movimento dezembro",
+        total_debit: 300,
+        total_credit: 300,
+      }),
+      // Opening on 2026-01-01: +200 D on acc_caixa -> belongs to SALDO ANTERIOR when start === 2026-01-01
+      makeEntry({
+        id: "e_open_jan1",
+        entry_date: "2026-01-01",
+        origin: "opening",
+        description: "Saldo inicial",
+        total_debit: 200,
+        total_credit: 200,
+      }),
+      // Early January movement (2026-01-05): +100 D on acc_caixa -> opening when start === 2026-01-10
+      makeEntry({
+        id: "e_jan5",
+        entry_date: "2026-01-05",
+        description: "Entrada dia 5",
+        total_debit: 100,
+        total_credit: 100,
+      }),
+      // Inside mid-month period (2026-01-15): -50 C on acc_caixa
+      makeEntry({
+        id: "e_jan15",
+        entry_date: "2026-01-15",
+        description: "Saída dia 15",
+        total_debit: 50,
+        total_credit: 50,
+      }),
+    ];
+
+    const allLines: JournalEntryLineRecord[] = [
+      makeLine({ id: "ld_1", entry_id: "e_dec", line_no: 1, account_id: "acc_caixa", debit: 300 }),
+      makeLine({
+        id: "ld_2",
+        entry_id: "e_dec",
+        line_no: 2,
+        account_id: "acc_parada",
+        credit: 150,
+      }),
+      makeLine({
+        id: "ld_3",
+        entry_id: "e_dec",
+        line_no: 3,
+        account_id: "acc_receita",
+        credit: 150,
+      }),
+
+      makeLine({
+        id: "lo_1",
+        entry_id: "e_open_jan1",
+        line_no: 1,
+        account_id: "acc_caixa",
+        debit: 200,
+      }),
+      makeLine({
+        id: "lo_2",
+        entry_id: "e_open_jan1",
+        line_no: 2,
+        account_id: "acc_receita",
+        credit: 200,
+      }),
+
+      makeLine({
+        id: "lj5_1",
+        entry_id: "e_jan5",
+        line_no: 1,
+        account_id: "acc_caixa",
+        debit: 100,
+      }),
+      makeLine({
+        id: "lj5_2",
+        entry_id: "e_jan5",
+        line_no: 2,
+        account_id: "acc_receita",
+        credit: 100,
+      }),
+
+      makeLine({
+        id: "lj15_1",
+        entry_id: "e_jan15",
+        line_no: 1,
+        account_id: "acc_despesa",
+        debit: 50,
+      }),
+      makeLine({
+        id: "lj15_2",
+        entry_id: "e_jan15",
+        line_no: 2,
+        account_id: "acc_caixa",
+        credit: 50,
+      }),
+    ];
+
+    const builtAgg = buildMonthlyAggregatesFromLedger(allEntries, allLines);
+    const aggSnapshot = {
+      initialized: true,
+      meta: builtAgg.metaControl,
+      monthControls: builtAgg.monthControls,
+      byMonth: builtAgg.byMonth,
+      usedFallback: false,
+    };
+    const analyticIds = ["acc_caixa", "acc_banco", "acc_zerada", "acc_parada"];
+
+    // Case A: full month starting 2026-01-01 (Dec + Jan 1 opening = 300 + 200 = 500 D on acc_caixa; -150 C on acc_parada)
+    const mirrorFull = computeGeneralReconciliationSnapshotFromRecords({
+      entries: allEntries,
+      lines: allLines,
+      start: "2026-01-01",
+      end: "2026-01-31",
+      analyticAccountIds: analyticIds,
+    });
+    const aggFull = computeOpeningCentsFromAggregates({
+      aggregates: aggSnapshot,
+      start: "2026-01-01",
+      analyticAccountIds: analyticIds,
+    });
+    expect(mirrorFull.openingCentsByAccountId).toEqual({ acc_caixa: 50000, acc_parada: -15000 });
+    expect(aggFull).toEqual(mirrorFull.openingCentsByAccountId);
+    // e_open_jan1 is in SALDO ANTERIOR and NOT repeated in period entries
+    expect(mirrorFull.entries.map((e) => e.id).sort()).toEqual(["e_jan15", "e_jan5"]);
+
+    // Case B: mid-month start 2026-01-10 (Dec + Jan 1 opening + Jan 5 = 600 D on acc_caixa)
+    const mirrorPartial = computeGeneralReconciliationSnapshotFromRecords({
+      entries: allEntries,
+      lines: allLines,
+      start: "2026-01-10",
+      end: "2026-01-31",
+      analyticAccountIds: analyticIds,
+    });
+    const janEntries = allEntries.filter((e) => e.entry_date >= "2026-01-01");
+    const janEntryIds = new Set(janEntries.map((e) => e.id));
+    const aggPartial = computeOpeningCentsFromAggregates({
+      aggregates: aggSnapshot,
+      start: "2026-01-10",
+      analyticAccountIds: analyticIds,
+      partialStartMonthEntries: janEntries,
+      partialStartMonthLines: allLines.filter((l) => janEntryIds.has(l.entry_id)),
+    });
+    expect(mirrorPartial.openingCentsByAccountId).toEqual({ acc_caixa: 60000, acc_parada: -15000 });
+    expect(aggPartial).toEqual(mirrorPartial.openingCentsByAccountId);
+    expect(mirrorPartial.entries.map((e) => e.id)).toEqual(["e_jan15"]);
+  });
+
+  it("1A + 2A + 3A + 4A: builds cuts with opening/running D/C sign inversion, stopped account with balance, read-only closing/mid-opening, 3-option filter preserving running balances, and same-day suggestions only", () => {
     const descendants = resolveDescendantAnalyticAccounts("acc_syn_1", ACCOUNTS);
-    expect(descendants.map((a) => a.id)).toEqual(["acc_caixa", "acc_banco", "acc_zerada"]);
+    expect(descendants.map((a) => a.id)).toEqual([
+      "acc_caixa",
+      "acc_banco",
+      "acc_zerada",
+      "acc_parada",
+    ]);
 
     const periodEntries: JournalEntryRecord[] = [
-      // Unsorted intentionally to verify 3A ascending chronological sort
+      // Unsorted intentionally to verify deterministic ordering: date -> created_at -> entry_id -> line_no
       makeEntry({
         id: "e_2",
         entry_date: "2026-01-12",
         description: "Pagamento fornecedor Beta",
-        total_debit: 500,
-        total_credit: 500,
+        total_debit: 1500,
+        total_credit: 1500,
       }),
       makeEntry({
         id: "e_1_d",
@@ -261,6 +429,25 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
         total_debit: 200,
         total_credit: 200,
       }),
+      // 3A: opening on start date (2026-01-01) belongs ONLY in SALDO ANTERIOR (not repeated in rows)
+      makeEntry({
+        id: "e_opening_start",
+        entry_date: "2026-01-01",
+        origin: "opening",
+        description: "Saldo inicial dia 01",
+        total_debit: 300,
+        total_credit: 300,
+      }),
+      // 3A: closing entry inside period -> displayed read-only (no checkbox) so Saldo atual matches Balancete
+      makeEntry({
+        id: "e_closing",
+        entry_date: "2026-01-31",
+        origin: "closing",
+        description: "Encerramento mensal",
+        total_debit: 1000,
+        total_credit: 1000,
+      }),
+      // Bank reconciled item on acc_banco
       makeEntry({
         id: "e_4_bank",
         entry_date: "2026-01-15",
@@ -268,15 +455,7 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
         total_debit: 4000,
         total_credit: 4000,
       }),
-      // Ineligible entries must be ignored
-      makeEntry({
-        id: "e_opening",
-        entry_date: "2026-01-01",
-        origin: "opening",
-        description: "Saldo inicial",
-        total_debit: 1000,
-        total_credit: 1000,
-      }),
+      // Draft must be ignored
       makeEntry({
         id: "e_draft",
         entry_date: "2026-01-10",
@@ -339,9 +518,39 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
         entry_id: "e_2",
         line_no: 1,
         account_id: "acc_despesa",
-        debit: 500,
+        debit: 1500,
       }),
-      makeLine({ id: "l_2_c", entry_id: "e_2", line_no: 2, account_id: "acc_caixa", credit: 500 }),
+      makeLine({ id: "l_2_c", entry_id: "e_2", line_no: 2, account_id: "acc_caixa", credit: 1500 }),
+
+      makeLine({
+        id: "l_open_d",
+        entry_id: "e_opening_start",
+        line_no: 1,
+        account_id: "acc_caixa",
+        debit: 300,
+      }),
+      makeLine({
+        id: "l_open_c",
+        entry_id: "e_opening_start",
+        line_no: 2,
+        account_id: "acc_receita",
+        credit: 300,
+      }),
+
+      makeLine({
+        id: "l_close_d",
+        entry_id: "e_closing",
+        line_no: 1,
+        account_id: "acc_caixa",
+        debit: 1000,
+      }),
+      makeLine({
+        id: "l_close_c",
+        entry_id: "e_closing",
+        line_no: 2,
+        account_id: "acc_receita",
+        credit: 1000,
+      }),
 
       makeLine({
         id: "l_4_d",
@@ -356,21 +565,6 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
         line_no: 2,
         account_id: "acc_receita",
         credit: 4000,
-      }),
-
-      makeLine({
-        id: "l_open_d",
-        entry_id: "e_opening",
-        line_no: 1,
-        account_id: "acc_caixa",
-        debit: 1000,
-      }),
-      makeLine({
-        id: "l_open_c",
-        entry_id: "e_opening",
-        line_no: 2,
-        account_id: "acc_receita",
-        credit: 1000,
       }),
 
       makeLine({
@@ -413,59 +607,85 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
       accounts: ACCOUNTS,
       periodEntries,
       periodLines,
+      openingCentsByAccountId: {
+        acc_caixa: 30000, // 300,00 D
+        acc_parada: -75000, // 750,00 C (no movements in period -> STILL SHOWN under 1A!)
+      },
       controls,
       start: "2026-01-01",
       end: "2026-01-31",
       closedUntil: "",
     });
 
-    // 2A: only analytics with >= 1 eligible movement; acc_zerada counted in emptyAnalyticCount
+    // 1A: acc_caixa (moves), acc_banco (moves), acc_parada (opening != 0, 0 moves) shown; ONLY acc_zerada omitted!
     expect(view.isSynthetic).toBe(true);
-    expect(view.totalDescendantAnalytics).toBe(3);
+    expect(view.totalDescendantAnalytics).toBe(4);
     expect(view.emptyAnalyticCount).toBe(1);
-    expect(view.cuts.map((c) => c.account.id)).toEqual(["acc_caixa", "acc_banco"]);
-    expect(view.totals).toEqual({ all: 5, reconciled: 2, pending: 3 });
+    expect(view.cuts.map((c) => c.account.id)).toEqual(["acc_caixa", "acc_banco", "acc_parada"]);
 
-    // 3A: ascending chronological order inside acc_caixa (opening & draft excluded)
+    // Verify acc_caixa running balance with D -> C -> 0,00 sign inversion & exact closing math
     const caixa = view.cuts[0]!;
-    expect(caixa.rows.map((r) => r.lineId)).toEqual(["l_3_d", "l_1_d", "l_1_c", "l_2_c"]);
-    expect(caixa.rows.map((r) => r.date)).toEqual([
-      "2026-01-02",
-      "2026-01-05",
-      "2026-01-05",
-      "2026-01-12",
-    ]);
-    expect(caixa.rows[1]!.history).toBe("Transferência entrada Caixa");
-    expect(caixa.rows[1]!.memo).toBe("NF 101");
-    expect(caixa.rows[1]!.counterpartDescription).toBe("3.1.1.01 · Receita de Serviços");
-    expect(formatMovementDcCents(caixa.rows[1]!.amountCents, caixa.rows[1]!.side)).toBe("500,00 D");
-    expect(formatMovementDcCents(caixa.rows[2]!.amountCents, caixa.rows[2]!.side)).toBe("500,00 C");
-
-    // 4A: bank-reconciled item is read-only and NOT selectable for D×C
-    const banco = view.cuts[1]!;
-    expect(banco.rows[0]!.reconciliationStatus).toBe("bank");
-    expect(banco.rows[0]!.canSelectForInternalMatch).toBe(false);
-
-    // 3-option status filter inside each cut
-    expect(filterGeneralReconciliationRows(caixa.rows, "all")).toHaveLength(4);
-    expect(filterGeneralReconciliationRows(caixa.rows, "reconciled").map((r) => r.lineId)).toEqual([
+    expect(caixa.openingCents).toBe(30000); // 300,00 D
+    expect(caixa.rows.map((r) => r.lineId)).toEqual([
       "l_3_d",
-    ]);
-    expect(filterGeneralReconciliationRows(caixa.rows, "pending").map((r) => r.lineId)).toEqual([
       "l_1_d",
       "l_1_c",
       "l_2_c",
+      "l_close_d",
     ]);
-    // Só conciliados includes bank-reconciled read-only items (4A)
-    expect(filterGeneralReconciliationRows(banco.rows, "reconciled").map((r) => r.lineId)).toEqual([
-      "l_4_d",
+    // Running balances:
+    // Opening: +300,00 D
+    // +200 D (l_3_d)     -> +500,00 D
+    // +500 D (l_1_d)     -> +1.000,00 D
+    // -500 C (l_1_c)     -> +500,00 D
+    // -1500 C (l_2_c)    -> -1.000,00 C (sign flip D -> C!)
+    // +1000 D (l_close_d)-> 0,00 (exact zero!)
+    expect(caixa.rows.map((r) => formatDcCents(r.runningBalanceCents))).toEqual([
+      "500,00 D",
+      "1.000,00 D",
+      "500,00 D",
+      "1.000,00 C",
+      "0,00",
     ]);
-    expect(filterGeneralReconciliationRows(banco.rows, "pending")).toHaveLength(0);
+    expect(caixa.periodDebitCents).toBe(170000); // 200 + 500 + 1000
+    expect(caixa.periodCreditCents).toBe(200000); // 500 + 1500
+    expect(caixa.closingCents).toBe(0); // 300 + 1700 - 2000 = 0,00
+    expect(caixa.openingCents + caixa.periodDebitCents - caixa.periodCreditCents).toBe(
+      caixa.closingCents,
+    );
 
-    // Exact monetary search (1A) works on 4.000,00
+    // 3A: closing row is read-only & non-selectable
+    const closingRow = caixa.rows[4]!;
+    expect(closingRow.reconciliationStatus).toBe("readonly");
+    expect(closingRow.entryOrigin).toBe("closing");
+    expect(closingRow.canSelectForInternalMatch).toBe(false);
+
+    // 1A: stopped account acc_parada has opening = closing = 750,00 C and 0 movements
+    const parada = view.cuts[2]!;
+    expect(parada.openingCents).toBe(-75000);
+    expect(parada.periodDebitCents).toBe(0);
+    expect(parada.periodCreditCents).toBe(0);
+    expect(parada.closingCents).toBe(-75000);
+    expect(formatDcCents(parada.closingCents)).toBe("750,00 C");
+    expect(parada.rows).toHaveLength(0);
+
+    // 2A: filtering by status or value preserves true full-period runningBalanceCents!
+    const pendingCaixa = filterGeneralReconciliationRows(caixa.rows, "pending");
+    expect(pendingCaixa.map((r) => r.lineId)).toEqual(["l_1_d", "l_1_c", "l_2_c"]);
+    expect(pendingCaixa.map((r) => formatDcCents(r.runningBalanceCents))).toEqual([
+      "1.000,00 D",
+      "500,00 D",
+      "1.000,00 C",
+    ]);
+
+    // 4A: bank-reconciled item is read-only and included in Só conciliados
+    const banco = view.cuts[1]!;
+    expect(banco.rows[0]!.reconciliationStatus).toBe("bank");
+    expect(banco.rows[0]!.canSelectForInternalMatch).toBe(false);
+    expect(filterGeneralReconciliationRows(banco.rows, "reconciled")).toHaveLength(1);
     expect(filterGeneralReconciliationRows(banco.rows, "all", "4.000,00")).toHaveLength(1);
 
-    // Same-day suggestions ONLY: l_1_d (01-05) matches l_1_c (01-05), NEVER l_2_c (01-12)
+    // Same-day suggestions ONLY (01-05 D matches 01-05 C; never 01-12 or different day)
     const suggestionsAll = buildSameDaySuggestionsForVisibleRows({
       visibleRows: caixa.rows,
       closedUntil: "",
@@ -475,7 +695,6 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
     expect(suggestionsAll[0]!.credit.id).toBe("l_1_c");
     expect(suggestionsAll[0]!.daysDiff).toBe(0);
 
-    // Different-day equal values produce ZERO suggestions when sameDayOnly is true
     const diffDaySuggestions = suggestExactOneToOneInternalMatches({
       debits: [
         {
@@ -529,12 +748,11 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
     });
     expect(readSavedGeneralSelection("u2", "ent_demo")).toBeNull();
 
-    // Verify patrimonial avoids aggregate/bank queries in model.ts
     expect(AGGREGATE_PAGES.has("patrimonial")).toBe(false);
     expect(PAGE_DATASETS["patrimonial"]).toEqual(["accounts", "controls"]);
   });
 
-  it("UI flow: pure selection -> 1 single query -> exact 5 columns without balances -> 3-option filter & mark/undo without re-query or reset", async () => {
+  it("UI flow (1A/2A/3A/4A): 6 columns with SALDO ANTERIOR + Saldo D/C + 4 cut totalizers, stopped account with balance, active filter notice without re-query, read-only closing/bank, and inline match/undo", async () => {
     mockRunInternalMatch.mockReset();
     mockUndoInternalMatch.mockReset();
 
@@ -542,6 +760,7 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
       makeEntry({
         id: "je_a",
         entry_date: "2026-01-05",
+        created_at: "2026-01-05T09:00:00.000Z",
         description: "Depósito mesma data",
         total_debit: 400,
         total_credit: 400,
@@ -549,9 +768,18 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
       makeEntry({
         id: "je_b",
         entry_date: "2026-01-05",
+        created_at: "2026-01-05T10:00:00.000Z",
         description: "Retirada mesma data",
         total_debit: 400,
         total_credit: 400,
+      }),
+      makeEntry({
+        id: "je_close",
+        entry_date: "2026-01-31",
+        origin: "closing",
+        description: "Encerramento do mês",
+        total_debit: 700,
+        total_credit: 700,
       }),
       makeEntry({
         id: "je_bank",
@@ -579,6 +807,20 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
       }),
       makeLine({ id: "ln_c", entry_id: "je_b", line_no: 2, account_id: "acc_caixa", credit: 400 }),
       makeLine({
+        id: "ln_close_cp",
+        entry_id: "je_close",
+        line_no: 1,
+        account_id: "acc_despesa",
+        debit: 700,
+      }),
+      makeLine({
+        id: "ln_close",
+        entry_id: "je_close",
+        line_no: 2,
+        account_id: "acc_caixa",
+        credit: 700,
+      }),
+      makeLine({
         id: "ln_bank",
         entry_id: "je_bank",
         line_no: 1,
@@ -597,9 +839,12 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
     const snapshotLoader = vi.fn(async () => ({
       entries: snapshotEntries,
       lines: snapshotLines,
+      openingCentsByAccountId: {
+        acc_caixa: 50000, // 500,00 D -> +400 D (900 D) - 400 C (500 D) - 700 C (200,00 C)!
+        acc_parada: -32000, // 320,00 C (stopped with opening balance -> visible under 1A!)
+      },
     }));
 
-    // Pre-save selection for acc_syn_1 to test Stage 1 -> Stage 2 cleanly
     writeSavedGeneralSelection("u_test", "ent_demo", {
       start: "2026-01-01",
       end: "2026-01-31",
@@ -660,66 +905,94 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
     expect(screen.getByLabelText("Data inicial")).toHaveValue("2026-01-01");
     expect(screen.getByLabelText("Data final")).toHaveValue("2026-01-31");
     expect(snapshotLoader).toHaveBeenCalledTimes(0);
-    expect(screen.queryByText(/SALDO ANTERIOR/i)).toBeNull();
-    expect(screen.queryByText(/Razão por conta/i)).toBeNull();
-    expect(screen.queryByText(/Conferência de saldos/i)).toBeNull();
 
-    // Submit Consultar -> triggers 1 single query
     fireEvent.click(screen.getByRole("button", { name: "Consultar" }));
 
     await waitFor(() => {
       expect(screen.getByText("Caixa Geral")).toBeInTheDocument();
     });
     expect(snapshotLoader).toHaveBeenCalledTimes(1);
-
-    // Period stays locked to 01/01/2026 a 31/01/2026 (never reset to global 2026-12-31!)
     expect(screen.getByText("01/01/2026 a 31/01/2026")).toBeInTheDocument();
 
-    // Synthetic notice (2A) for acc_zerada
-    expect(screen.getByText("1 conta analítica sem lançamentos no período.")).toBeInTheDocument();
-
-    // Exact 5 columns, NO Saldo, NO SALDO ANTERIOR
+    // 1A: 3 cuts rendered (acc_caixa, acc_banco, acc_parada); ONLY acc_zerada omitted with notice
+    expect(
+      screen.getByText("1 conta analítica zerada e sem lançamentos no período."),
+    ).toBeInTheDocument();
     const tables = screen.getAllByRole("table");
-    expect(tables).toHaveLength(2);
+    expect(tables).toHaveLength(3);
+
+    // Exact 6 columns (4A: no extra footer closing row)
     const headers = within(tables[0]!)
       .getAllByRole("columnheader")
       .map((th) => th.textContent?.trim());
-    expect(headers).toEqual(["Conciliado", "Data", "Histórico", "Descrição C/P", "Valor D/C"]);
-    expect(screen.queryByText(/SALDO ANTERIOR/i)).toBeNull();
+    expect(headers).toEqual([
+      "Conciliado",
+      "Data",
+      "Histórico",
+      "Descrição C/P",
+      "Valor D/C",
+      "Saldo D/C",
+    ]);
 
-    // Bank-reconciled item is read-only (4A): no checkbox and no Desfazer button on Banco cut
+    // Verify Caixa Geral 4A top totalizers (500,00 D + 400,00 - 1.100,00 = 200,00 C) & first row SALDO ANTERIOR
+    const caixaSection = screen.getByRole("region", { name: /1\.1\.1\.01 Caixa Geral/i });
+    expect(within(caixaSection).getByText("Saldo anterior")).toBeInTheDocument();
+    expect(within(caixaSection).getByText("Débitos")).toBeInTheDocument();
+    expect(within(caixaSection).getByText("Créditos")).toBeInTheDocument();
+    expect(within(caixaSection).getByText("Saldo atual")).toBeInTheDocument();
+    expect(within(caixaSection).getByText("1.100,00")).toBeInTheDocument(); // Créditos = 400 + 700
+    expect(within(caixaSection).getAllByText("200,00 C").length).toBeGreaterThanOrEqual(2); // Saldo atual + last running row
+
+    const caixaBodyRows = within(tables[0]!).getAllByRole("row").slice(1); // exclude thead row
+    expect(within(caixaBodyRows[0]!).getByText("SALDO ANTERIOR")).toBeInTheDocument();
+    expect(within(caixaBodyRows[0]!).queryByRole("checkbox")).toBeNull();
+    expect(within(caixaBodyRows[0]!).getByText("500,00 D")).toBeInTheDocument();
+
+    // 3A: closing row in Caixa Geral is read-only with Encerramento badge and NO checkbox
+    expect(within(caixaSection).getByText("Encerramento")).toBeInTheDocument();
+    expect(within(caixaSection).getAllByRole("checkbox")).toHaveLength(2); // only ln_d & ln_c
+
+    // 1A: stopped account acc_parada appears with SALDO ANTERIOR (320,00 C) and no movements
+    const paradaSection = screen.getByRole("region", {
+      name: /1\.1\.1\.04 Conta Parada Com Saldo/i,
+    });
+    expect(within(paradaSection).getByText("SALDO ANTERIOR")).toBeInTheDocument();
+    expect(within(paradaSection).getByText("Nenhum movimento no período.")).toBeInTheDocument();
+    expect(within(paradaSection).getAllByText("320,00 C").length).toBeGreaterThanOrEqual(3); // Saldo anterior, Saldo atual, SALDO ANTERIOR row
+
+    // 4A: bank-reconciled item is read-only
     const bancoSection = screen.getByRole("region", { name: /1\.1\.1\.02 Banco Exemplo/i });
     expect(within(bancoSection).getByText("Conciliado (Bancária)")).toBeInTheDocument();
     expect(within(bancoSection).queryByRole("checkbox")).toBeNull();
-    expect(within(bancoSection).queryByRole("button", { name: /Desfazer/i })).toBeNull();
 
-    // Filter opens in Todos (3) with Só conciliados (1) and Só não conciliados (2)
-    const btnTodos = screen.getByRole("button", { name: /Todos\s*\(3\)/i });
-    const btnConciliados = screen.getByRole("button", { name: /Só conciliados\s*\(1\)/i });
-    const btnNaoConciliados = screen.getByRole("button", { name: /Só não conciliados\s*\(2\)/i });
-    expect(btnTodos).toHaveAttribute("aria-pressed", "true");
-
-    // Check one pending debit item, then switch to Só conciliados -> selection is pruned, zero re-query!
-    const caixaSection = screen.getByRole("region", { name: /1\.1\.1\.01 Caixa Geral/i });
+    // 2A: check pending debit then switch to Só conciliados -> SALDO ANTERIOR remains visible, active filter notice shown, selection pruned, ZERO re-query!
     const [debitCb] = within(caixaSection).getAllByRole("checkbox");
     fireEvent.click(debitCb!);
     expect(within(caixaSection).getByText("1 selecionado(s)")).toBeInTheDocument();
 
-    fireEvent.click(btnConciliados);
-    expect(btnConciliados).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: /Só conciliados/i }));
+    expect(within(caixaSection).getByText("SALDO ANTERIOR")).toBeInTheDocument();
+    expect(
+      within(caixaSection).getByText(
+        "Filtro ativo: exibindo 0 de 3 lançamentos; saldos e totais refletem o período completo.",
+      ),
+    ).toBeInTheDocument();
     expect(within(caixaSection).queryByText("1 selecionado(s)")).toBeNull();
-    expect(within(caixaSection).queryByText(/sugestão de conciliação no mesmo dia/i)).toBeNull();
     expect(within(bancoSection).getByText("TED bancária conciliada")).toBeInTheDocument();
     expect(snapshotLoader).toHaveBeenCalledTimes(1);
 
-    // Switch to Só não conciliados -> shows only pending items, zero re-query
-    fireEvent.click(btnNaoConciliados);
-    expect(within(caixaSection).getByText("Depósito mesma data")).toBeInTheDocument();
-    expect(within(caixaSection).getByText("Retirada mesma data")).toBeInTheDocument();
-    expect(within(bancoSection).queryByText("TED bancária conciliada")).toBeNull();
+    // Switch to Só não conciliados -> shows 2 of 3 pending items, keeps SALDO ANTERIOR + true running balances, ZERO re-query
+    fireEvent.click(screen.getByRole("button", { name: /Só não conciliados/i }));
+    expect(within(caixaSection).getByText("SALDO ANTERIOR")).toBeInTheDocument();
+    expect(
+      within(caixaSection).getByText(
+        "Filtro ativo: exibindo 2 de 3 lançamentos; saldos e totais refletem o período completo.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(caixaSection).getByText("900,00 D")).toBeInTheDocument(); // true running balance after +400 D!
     expect(snapshotLoader).toHaveBeenCalledTimes(1);
 
-    // Select both D and C (400 D x 400 C, diff 0) and reconcile inline -> zero re-query!
+    // Inline match 1:1 -> zero re-query!
     const matchControl: Control = {
       id: "imatch_new",
       kind: "account_match",
@@ -737,25 +1010,22 @@ describe("Item 1: Conciliação Geral — lógica pura (1A, 2A, 3A, 4A + filtro 
     const checkboxes = within(caixaSection).getAllByRole("checkbox");
     fireEvent.click(checkboxes[0]!);
     fireEvent.click(checkboxes[1]!);
-    const reconcileBtn = within(caixaSection).getByRole("button", {
-      name: "Conciliar selecionados",
-    });
-    expect(reconcileBtn).not.toBeDisabled();
-    fireEvent.click(reconcileBtn);
+    fireEvent.click(within(caixaSection).getByRole("button", { name: "Conciliar selecionados" }));
 
     await waitFor(() => {
       expect(mockRunInternalMatch).toHaveBeenCalledTimes(1);
     });
     expect(snapshotLoader).toHaveBeenCalledTimes(1);
 
-    // Switch back to Todos -> both rows show Conciliado (D×C) with Desfazer button
-    fireEvent.click(screen.getByRole("button", { name: /Todos\s*\(3\)/i }));
+    // Switch back to Todos -> both rows show Conciliado (D×C) + Desfazer; Saldo atual still 200,00 C
+    fireEvent.click(screen.getByRole("button", { name: /Todos/i }));
     await waitFor(() => {
       expect(within(caixaSection).getAllByText("Conciliado (D×C)")).toHaveLength(2);
     });
+    expect(within(caixaSection).getAllByText("200,00 C").length).toBeGreaterThanOrEqual(2);
     expect(snapshotLoader).toHaveBeenCalledTimes(1);
 
-    // Click Desfazer -> ConfirmDialog -> confirm -> reverts without re-query!
+    // Undo via ConfirmDialog -> zero re-query!
     const undoneControl: Control = {
       ...matchControl,
       data: { ...matchControl.data, undone: "1", undoneAt: "2026-01-06T00:00:00.000Z" },

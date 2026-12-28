@@ -6,7 +6,7 @@ import type {
 import type { Control } from "@/integrations/firebase/controls";
 import { compareCodes } from "@/lib/accounts";
 import { compileSearchQuery, matchesSearchQuery } from "@/lib/amount-search";
-import { filterReversedPairs, isValidIsoDate, ledger as buildLedger } from "@/lib/books";
+import { filterReversedPairs, isValidIsoDate, ledger as buildLedger, sum } from "@/lib/books";
 import { formatDate, formatDecimal } from "@/lib/format";
 import {
   ACCOUNT_MATCH_KIND,
@@ -28,7 +28,7 @@ export interface GeneralReconciliationValidation {
   error: string | null;
 }
 
-export type GeneralReconciliationLineStatus = "internal" | "bank" | "pending";
+export type GeneralReconciliationLineStatus = "internal" | "bank" | "pending" | "readonly";
 export type GeneralReconciliationStatusFilter = "all" | "reconciled" | "pending";
 
 export interface GeneralReconciliationRow {
@@ -43,11 +43,15 @@ export interface GeneralReconciliationRow {
   creditCents: number;
   side: "D" | "C";
   amountCents: number;
+  /** True full-period cumulative debit-minus-credit integer cents after this movement (positive = D, negative = C, 0 = 0,00). */
+  runningBalanceCents: number;
   reconciliationStatus: GeneralReconciliationLineStatus;
   internalMatchGroupId: string | null;
   bankMatchControlId: string | null;
+  entryOrigin: JournalEntryRecord["origin"];
+  entryStatus: JournalEntryRecord["status"];
   isClosedPeriod: boolean;
-  /** True only for open-period pending items eligible for same-account D×C matching (excludes bank-reconciled 4A). */
+  /** True only for open-period pending posted regular items eligible for same-account D×C matching (excludes bank-reconciled 4A and opening/closing 3A). */
   canSelectForInternalMatch: boolean;
   createdAt: string;
   lineNo: number;
@@ -61,6 +65,14 @@ export interface GeneralReconciliationCutCounts {
 
 export interface GeneralReconciliationCut {
   account: AccountRecord;
+  /** Signed integer cents (debit - credit) prior to period start (including opening entries dated === start). */
+  openingCents: number;
+  /** Total integer cents of debits in the full period (before visual filter). */
+  periodDebitCents: number;
+  /** Total integer cents of credits in the full period (before visual filter). */
+  periodCreditCents: number;
+  /** Signed integer cents: openingCents + periodDebitCents - periodCreditCents. */
+  closingCents: number;
   rows: GeneralReconciliationRow[];
   counts: GeneralReconciliationCutCounts;
 }
@@ -70,8 +82,20 @@ export interface BuiltGeneralReconciliationView {
   isSynthetic: boolean;
   cuts: GeneralReconciliationCut[];
   totalDescendantAnalytics: number;
+  /** Count of descendant analytic accounts with openingCents === 0 AND zero movements in the period (1A). */
   emptyAnalyticCount: number;
   totals: GeneralReconciliationCutCounts;
+}
+
+/**
+ * Formats a signed balance in integer cents (debit - credit) with explicit D/C indicator:
+ * - > 0 -> "1.250,00 D"
+ * - < 0 -> "320,00 C"
+ * - === 0 -> "0,00"
+ */
+export function formatDcCents(valueCents: number): string {
+  if (!valueCents) return "0,00";
+  return `${formatDecimal(Math.abs(valueCents) / 100)} ${valueCents > 0 ? "D" : "C"}`;
 }
 
 /**
@@ -243,20 +267,24 @@ function buildCounterpartDescriptionForLine(params: {
 }
 
 /**
- * Builds reconciliation-only chronological cuts per analytic account for Conciliação Geral:
- * - Zero balances (no opening balance, no running balance, no balance totalizers).
- * - Single chronological ascending list per analytic cut (3A): `date ASC -> createdAt ASC -> entryId ASC -> lineNo ASC`.
- * - Synthetic account selection (2A): includes ONLY analytic children with >= 1 eligible movement in `[start, end]`,
- *   reporting `emptyAnalyticCount` separately for a subtle notice.
- * - Strict reconciliation eligibility: posted entries inside `[start, end]`, excluding draft/reversed/reversal/opening/closing
- *   and reversed pairs (`filterReversedPairs`).
- * - Bank-reconciled items (`4A`) are flagged `"bank"` and non-selectable (`canSelectForInternalMatch: false`).
+ * Builds ledger-style reconciliation cuts per analytic account for Conciliação Geral:
+ * - Integer-cent `openingCents`, `periodDebitCents`, `periodCreditCents`, `closingCents`
+ *   and per-row `runningBalanceCents` (`openingCents + Débitos - Créditos = closingCents`).
+ * - Single chronological ascending list per analytic cut: `date ASC -> createdAt ASC -> entryId ASC -> lineNo ASC`.
+ * - 1A (synthetic selection): includes analytic children with >= 1 period movement OR `openingCents !== 0`;
+ *   totally zeroed children (`openingCents === 0 && rows.length === 0`) are excluded and counted in `emptyAnalyticCount`.
+ * - 3A (exact Balancete/Razão closing): `opening` on `start` belongs solely to `SALDO ANTERIOR`;
+ *   `opening` after `start` and `closing` inside `[start, end]` are included as read-only rows (no checkbox)
+ *   so totals and running balances close centavo-for-centavo with Balancete/Razão.
+ * - Matched cancelled pairs inside `[start, end]` are removed cleanly via `filterReversedPairs`.
+ * - Bank-reconciled items are flagged `"bank"` and read-only (`canSelectForInternalMatch: false`).
  */
 export function buildGeneralReconciliationCuts(params: {
   selectedAccountId: string;
   accounts: readonly AccountRecord[];
   periodEntries: readonly JournalEntryRecord[];
   periodLines: readonly JournalEntryLineRecord[];
+  openingCentsByAccountId?: Readonly<Record<string, number>> | undefined;
   controls: readonly Control[];
   start: string;
   end: string;
@@ -267,6 +295,7 @@ export function buildGeneralReconciliationCuts(params: {
     accounts,
     periodEntries,
     periodLines,
+    openingCentsByAccountId = {},
     controls,
     start,
     end,
@@ -308,14 +337,8 @@ export function buildGeneralReconciliationCuts(params: {
   for (const row of activeRows) {
     if (!analyticIdSet.has(row.account_id)) continue;
     if (row.date < start || row.date > end) continue;
-    if (row.entry.status !== "posted") continue;
-    if (
-      row.entry.origin === "reversal" ||
-      row.entry.origin === "opening" ||
-      row.entry.origin === "closing"
-    ) {
-      continue;
-    }
+    // 3A: opening entry on period start date belongs exclusively to SALDO ANTERIOR
+    if (row.entry.origin === "opening" && row.date === start) continue;
     if (row.debit <= 0 && row.credit <= 0) continue;
     if (seenLineIds.has(row.id)) continue;
     seenLineIds.add(row.id);
@@ -326,7 +349,9 @@ export function buildGeneralReconciliationCuts(params: {
   }
 
   const allCuts: GeneralReconciliationCut[] = analytics.map((acc) => {
-    // 3A — Strict ascending chronological order
+    const openingCents = openingCentsByAccountId[acc.id] ?? 0;
+
+    // Deterministic ascending chronological order: date -> created_at -> entry_id -> line_no
     const accountLines = [...(linesByAccountId.get(acc.id) ?? [])].sort(
       (a, b) =>
         a.date.localeCompare(b.date) ||
@@ -335,22 +360,37 @@ export function buildGeneralReconciliationCuts(params: {
         a.line_no - b.line_no,
     );
 
+    let running = openingCents;
     let reconciledCount = 0;
     let pendingCount = 0;
 
     const rows: GeneralReconciliationRow[] = accountLines.map((line) => {
+      running += line.debit - line.credit;
       const side: "D" | "C" = line.debit > 0 ? "D" : "C";
       const amountCents = line.debit > 0 ? line.debit : line.credit;
       const internalMatchGroupId = internalMatchByLineId.get(line.id) ?? null;
       const bankMatchControlId = bankMatchByLineId.get(line.id) ?? null;
+
+      // 3A: opening (> start), closing, or non-posted / unpaired reversal rows are strictly read-only
+      const isSpecialReadOnly =
+        line.entry.status !== "posted" ||
+        line.entry.origin === "opening" ||
+        line.entry.origin === "closing" ||
+        line.entry.origin === "reversal";
+
       const reconciliationStatus: GeneralReconciliationLineStatus = internalMatchGroupId
         ? "internal"
         : bankMatchControlId
           ? "bank"
-          : "pending";
+          : isSpecialReadOnly
+            ? "readonly"
+            : "pending";
 
-      if (reconciliationStatus === "pending") pendingCount += 1;
-      else reconciledCount += 1;
+      if (reconciliationStatus === "internal" || reconciliationStatus === "bank") {
+        reconciledCount += 1;
+      } else if (reconciliationStatus === "pending") {
+        pendingCount += 1;
+      }
 
       const isClosedPeriod = Boolean(closedUntil && line.date <= closedUntil);
       const canSelectForInternalMatch = reconciliationStatus === "pending" && !isClosedPeriod;
@@ -376,9 +416,12 @@ export function buildGeneralReconciliationCuts(params: {
         creditCents: line.credit,
         side,
         amountCents,
+        runningBalanceCents: running,
         reconciliationStatus,
         internalMatchGroupId,
         bankMatchControlId,
+        entryOrigin: line.entry.origin,
+        entryStatus: line.entry.status,
         isClosedPeriod,
         canSelectForInternalMatch,
         createdAt: line.entry.created_at ?? "",
@@ -386,8 +429,16 @@ export function buildGeneralReconciliationCuts(params: {
       };
     });
 
+    const periodDebitCents = sum(rows, (r) => r.debitCents);
+    const periodCreditCents = sum(rows, (r) => r.creditCents);
+    const closingCents = openingCents + periodDebitCents - periodCreditCents;
+
     return {
       account: acc,
+      openingCents,
+      periodDebitCents,
+      periodCreditCents,
+      closingCents,
       rows,
       counts: {
         all: rows.length,
@@ -397,8 +448,10 @@ export function buildGeneralReconciliationCuts(params: {
     };
   });
 
-  // 2A — For synthetic accounts, show ONLY analytic cuts that have >= 1 movement in the period
-  const visibleCuts = isSynthetic ? allCuts.filter((cut) => cut.rows.length > 0) : allCuts;
+  // 1A — For synthetic accounts, include analytic children with >= 1 period movement OR openingCents !== 0
+  const visibleCuts = isSynthetic
+    ? allCuts.filter((cut) => cut.rows.length > 0 || cut.openingCents !== 0)
+    : allCuts;
   const emptyAnalyticCount = isSynthetic ? allCuts.length - visibleCuts.length : 0;
 
   const totals = visibleCuts.reduce<GeneralReconciliationCutCounts>(
@@ -421,11 +474,12 @@ export function buildGeneralReconciliationCuts(params: {
 }
 
 /**
- * Filters rows strictly in memory over the loaded snapshot:
+ * Filters rows strictly in memory over the loaded snapshot, preserving each row's true full-period
+ * `runningBalanceCents` computed before filtering (2A):
  * - "all" (Todos): all rows in the cut
- * - "reconciled" (Só conciliados): internal D×C AND read-only bank-reconciled (4A)
+ * - "reconciled" (Só conciliados): internal D×C AND read-only bank-reconciled
  * - "pending" (Só não conciliados): pending rows only
- * - Plus exact monetary/text search (1A)
+ * - Plus exact monetary/text search
  */
 export function filterGeneralReconciliationRows(
   rows: readonly GeneralReconciliationRow[],
@@ -434,7 +488,13 @@ export function filterGeneralReconciliationRows(
 ): GeneralReconciliationRow[] {
   const compiled = compileSearchQuery(search);
   return rows.filter((row) => {
-    if (statusFilter === "reconciled" && row.reconciliationStatus === "pending") return false;
+    if (
+      statusFilter === "reconciled" &&
+      row.reconciliationStatus !== "internal" &&
+      row.reconciliationStatus !== "bank"
+    ) {
+      return false;
+    }
     if (statusFilter === "pending" && row.reconciliationStatus !== "pending") return false;
 
     if (!compiled.raw) return true;
@@ -443,12 +503,19 @@ export function filterGeneralReconciliationRows(
         ? "conciliado dxc"
         : row.reconciliationStatus === "bank"
           ? "conciliado bancaria"
-          : "pendente nao conciliado";
+          : row.reconciliationStatus === "readonly"
+            ? row.entryOrigin === "closing"
+              ? "encerramento somente leitura"
+              : row.entryOrigin === "opening"
+                ? "abertura somente leitura"
+                : "somente leitura"
+            : "pendente nao conciliado";
 
     return matchesSearchQuery(compiled, {
       text: `${formatDate(row.date)} ${row.date} ${row.history} ${row.memo ?? ""} ${row.counterpartDescription} ${statusLabel}`,
       debitCents: row.debitCents > 0 ? [row.debitCents] : [],
       creditCents: row.creditCents > 0 ? [row.creditCents] : [],
+      signedCents: [row.runningBalanceCents],
     });
   });
 }
