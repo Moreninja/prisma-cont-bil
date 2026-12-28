@@ -3,7 +3,10 @@ import { useQueryClient } from "@tanstack/react-query";
 import { saveBankAccount, toggleBankAccountActive } from "@/integrations/firebase/db";
 import { useEntity } from "@/hooks/use-entity";
 import { useBankAccounts, useAccounts, keys } from "@/hooks/use-cadastros";
+import { clearCatalogCache } from "@/lib/catalog-cache";
+import { patchCatalogItemFields } from "@/lib/query-cache-patch";
 import { formatDecimal, friendlyError, parseMoneyInput } from "@/lib/format";
+import { getBankLedgerDisplayName } from "@/lib/bank-display";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -24,6 +27,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { AccountCombobox } from "@/components/account-combobox";
+import { QueryErrorState } from "@/components/query-error-state";
 import { toast } from "sonner";
 import { Building2, MoreHorizontal, Pencil, Plus } from "lucide-react";
 
@@ -90,18 +94,25 @@ const empty: FormState = {
 export function BankAccountsPage() {
   const { user, entity, canEdit } = useEntity();
   const queryClient = useQueryClient();
-  const { data: bankAccounts = [], isLoading } = useBankAccounts(entity.id);
+  const {
+    data: bankAccounts = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useBankAccounts(entity.id);
   const { data: accounts = [] } = useAccounts(entity.id);
 
   const [form, setForm] = useState<FormState | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const accountById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const analytic = useMemo(
     () => accounts.filter((a) => a.account_type === "analytic" && a.is_active),
     [accounts],
   );
   const accountLabel = (id: string) => {
-    const a = accounts.find((x) => x.id === id);
+    const a = accountById.get(id);
     return a ? `${a.code} · ${a.description}` : "";
   };
 
@@ -137,6 +148,7 @@ export function BankAccountsPage() {
       });
       toast.success(form.id ? "Conta bancária atualizada." : "Conta bancária criada.");
       setForm(null);
+      clearCatalogCache(user.uid, entity.id, "bank-accounts");
       void queryClient.invalidateQueries({ queryKey: keys.bankAccounts(entity.id) });
     } catch (error) {
       toast.error(friendlyError(error));
@@ -148,7 +160,14 @@ export function BankAccountsPage() {
   const toggleActive = async (b: BankAccountRow) => {
     try {
       await toggleBankAccountActive(entity.id, b.id, !b.is_active);
-      void queryClient.invalidateQueries({ queryKey: keys.bankAccounts(entity.id) });
+      patchCatalogItemFields<BankAccountRow>(
+        queryClient,
+        keys.bankAccounts(entity.id),
+        b.id,
+        { is_active: !b.is_active },
+        undefined,
+        { uid: user.uid, entityId: entity.id, kind: "bank-accounts" },
+      );
       toast.success(b.is_active ? "Conta inativada." : "Conta reativada.");
     } catch (error) {
       toast.error(friendlyError(error));
@@ -166,10 +185,12 @@ export function BankAccountsPage() {
   }, [bankAccounts]);
 
   return (
-    <div className="mx-auto max-w-6xl">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold">Contas Bancárias</h1>
+    <div className="mx-auto max-w-6xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-foreground">
+            Contas Bancárias
+          </h1>
           <p className="text-sm text-muted-foreground">
             {bankAccounts.length} conta(s) cadastrada(s)
           </p>
@@ -183,6 +204,13 @@ export function BankAccountsPage() {
 
       {isLoading ? (
         <p className="mt-6 text-sm text-muted-foreground">Carregando…</p>
+      ) : isError ? (
+        <QueryErrorState
+          error={error}
+          title="Não foi possível carregar as contas bancárias"
+          onRetry={() => void refetch()}
+          className="mt-4"
+        />
       ) : grouped.length === 0 ? (
         <Card className="mt-4">
           <CardContent className="flex flex-col items-center gap-2 p-10 text-center">
@@ -198,86 +226,93 @@ export function BankAccountsPage() {
             <div key={institution}>
               <h2 className="mb-2 text-sm font-medium text-muted-foreground">{institution}</h2>
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {list.map((b) => (
-                  <Card key={b.id} className="overflow-hidden">
-                    <div
-                      className="h-1.5"
-                      style={{ backgroundColor: b.color || "var(--color-sidebar-primary)" }}
-                    />
-                    <CardContent className="p-4">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="truncate font-medium">{b.name}</p>
-                          <p className="text-xs text-muted-foreground">
-                            {b.currency} ·{" "}
-                            {ACCOUNT_TYPES.find((t) => t.value === b.account_type)?.label}
-                          </p>
+                {list.map((b) => {
+                  const ledgerDisplayName = getBankLedgerDisplayName(b, accountById);
+                  const showNickname =
+                    b.name.trim() !== "" &&
+                    b.name.trim().toLowerCase() !== ledgerDisplayName.toLowerCase();
+                  return (
+                    <Card key={b.id} className="overflow-hidden">
+                      <div
+                        className="h-1.5"
+                        style={{ backgroundColor: b.color || "var(--color-sidebar-primary)" }}
+                      />
+                      <CardContent className="p-4">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="truncate font-medium">{ledgerDisplayName}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {b.currency} ·{" "}
+                              {ACCOUNT_TYPES.find((t) => t.value === b.account_type)?.label}
+                            </p>
+                          </div>
+                          {canEdit && (
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <button className="flex size-7 items-center justify-center rounded hover:bg-muted">
+                                  <MoreHorizontal className="size-4" />
+                                </button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end">
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    setForm({
+                                      id: b.id,
+                                      institution_name: b.institution_name,
+                                      name: b.name,
+                                      bank_code: b.bank_code ?? "",
+                                      branch: b.branch ?? "",
+                                      account_number: b.account_number ?? "",
+                                      account_type: b.account_type,
+                                      currency: b.currency,
+                                      ledger_account_id: b.ledger_account_id,
+                                      opening_balance:
+                                        b.opening_balance !== null
+                                          ? formatDecimal(b.opening_balance)
+                                          : "",
+                                      opening_balance_date: b.opening_balance_date ?? "",
+                                      color: b.color ?? "",
+                                      is_active: b.is_active,
+                                    })
+                                  }
+                                >
+                                  <Pencil className="size-4" /> Editar
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => void toggleActive(b)}>
+                                  {b.is_active ? "Inativar" : "Reativar"}
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          )}
                         </div>
-                        {canEdit && (
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild>
-                              <button className="flex size-7 items-center justify-center rounded hover:bg-muted">
-                                <MoreHorizontal className="size-4" />
-                              </button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
-                              <DropdownMenuItem
-                                onClick={() =>
-                                  setForm({
-                                    id: b.id,
-                                    institution_name: b.institution_name,
-                                    name: b.name,
-                                    bank_code: b.bank_code ?? "",
-                                    branch: b.branch ?? "",
-                                    account_number: b.account_number ?? "",
-                                    account_type: b.account_type,
-                                    currency: b.currency,
-                                    ledger_account_id: b.ledger_account_id,
-                                    opening_balance:
-                                      b.opening_balance !== null
-                                        ? formatDecimal(b.opening_balance)
-                                        : "",
-                                    opening_balance_date: b.opening_balance_date ?? "",
-                                    color: b.color ?? "",
-                                    is_active: b.is_active,
-                                  })
-                                }
-                              >
-                                <Pencil className="size-4" /> Editar
-                              </DropdownMenuItem>
-                              <DropdownMenuItem onClick={() => void toggleActive(b)}>
-                                {b.is_active ? "Inativar" : "Reativar"}
-                              </DropdownMenuItem>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
+                        <div className="mt-3 space-y-0.5 text-xs text-muted-foreground">
+                          {showNickname && <p className="truncate">Identificação: {b.name}</p>}
+                          {b.bank_code && (
+                            <p>
+                              Ag./Banco: {b.bank_code}
+                              {b.branch ? ` · ${b.branch}` : ""}
+                            </p>
+                          )}
+                          {b.account_number && <p>Conta: {b.account_number}</p>}
+                          <p className="truncate">{accountLabel(b.ledger_account_id)}</p>
+                          {b.opening_balance !== null && b.opening_balance !== undefined && (
+                            <p>
+                              Saldo inicial: {formatDecimal(b.opening_balance)}{" "}
+                              {b.opening_balance_date
+                                ? `(${b.opening_balance_date.split("-").reverse().join("/")})`
+                                : ""}
+                            </p>
+                          )}
+                        </div>
+                        {!b.is_active && (
+                          <Badge variant="outline" className="mt-2 text-muted-foreground">
+                            Inativa
+                          </Badge>
                         )}
-                      </div>
-                      <div className="mt-3 space-y-0.5 text-xs text-muted-foreground">
-                        {b.bank_code && (
-                          <p>
-                            Ag./Banco: {b.bank_code}
-                            {b.branch ? ` · ${b.branch}` : ""}
-                          </p>
-                        )}
-                        {b.account_number && <p>Conta: {b.account_number}</p>}
-                        <p className="truncate">{accountLabel(b.ledger_account_id)}</p>
-                        {b.opening_balance !== null && b.opening_balance !== undefined && (
-                          <p>
-                            Saldo inicial: {formatDecimal(b.opening_balance)}{" "}
-                            {b.opening_balance_date
-                              ? `(${b.opening_balance_date.split("-").reverse().join("/")})`
-                              : ""}
-                          </p>
-                        )}
-                      </div>
-                      {!b.is_active && (
-                        <Badge variant="outline" className="mt-2 text-muted-foreground">
-                          Inativa
-                        </Badge>
-                      )}
-                    </CardContent>
-                  </Card>
-                ))}
+                      </CardContent>
+                    </Card>
+                  );
+                })}
               </div>
             </div>
           ))}

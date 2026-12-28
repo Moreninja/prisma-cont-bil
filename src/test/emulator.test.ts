@@ -4,6 +4,7 @@ import * as db from "@/integrations/firebase/db";
 import * as journal from "@/integrations/firebase/accounting-db";
 import { restore, snapshot } from "@/integrations/firebase/archive";
 import { saveControls } from "@/integrations/firebase/controls";
+import { deleteJournalEntriesPermanently } from "@/integrations/firebase/journal-delete";
 vi.mock("@/lib/firebase", async () => {
   const { initializeApp } = await import("firebase/app");
   const { getFirestore, connectFirestoreEmulator } = await import("firebase/firestore");
@@ -21,7 +22,7 @@ vi.mock("@/lib/firebase", async () => {
   };
 });
 test.runIf(process.env["PRISMA_EMULATOR"] === "1")(
-  "importação, concorrência, competência, estorno e bloqueio",
+  "importação, concorrência, competência, exclusão definitiva e bloqueio",
   async () => {
     const u = "teste";
     const e = (await db.createUserEntity(u, "Testes")).id;
@@ -134,19 +135,12 @@ test.runIf(process.env["PRISMA_EMULATOR"] === "1")(
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     const entries = await journal.listJournalEntries(e, u);
     expect(entries).toHaveLength(2);
-    await journal.reversePostedJournalEntry(
-      e,
-      u,
-      entries[0]!,
-      await journal.listJournalEntryLines(e, u),
-      accountsById,
-      await journal.listFinancialTransactions(e, u),
-      entries,
-      "2026-11-11",
-    );
-    expect(await journal.listJournalEntries(e, u)).toHaveLength(4);
+    await deleteJournalEntriesPermanently(e, u, [entries[0]!.id]);
+    expect(await journal.listJournalEntries(e, u)).toHaveLength(0);
     const retry = { ...params, txn: (await journal.listFinancialTransactions(e, u))[0]! };
     await journal.postFinancialTransactionToLedger(e, u, retry);
+    const reposted = await journal.listJournalEntries(e, u);
+    expect(reposted).toHaveLength(2);
     await saveControls(
       e,
       u,
@@ -159,14 +153,14 @@ test.runIf(process.env["PRISMA_EMULATOR"] === "1")(
         description: "Teste",
         origin: "manual",
         lines: (await journal.listJournalEntryLines(e, u)).filter(
-          (l) => l.entry_id === entries[0]!.id,
+          (l) => l.entry_id === reposted[0]!.id,
         ),
         accountsById,
         postImmediately: true,
       }),
     ).rejects.toThrow();
     const restored = await restore(await snapshot(e, "Testes", u), u);
-    expect(await journal.listJournalEntries(restored, u)).toHaveLength(6);
+    expect(await journal.listJournalEntries(restored, u)).toHaveLength(2);
     // Fail after the first chunk, verify isolation and resume at the stored cursor.
     const many = {
       ...input,

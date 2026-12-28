@@ -10,6 +10,8 @@ import {
   type DocumentData,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
+import { assertOnlineForWrite } from "@/lib/connectivity";
+import { isInternalSyncControlKind } from "@/lib/local-mirror";
 import { readAll } from "./controls";
 import { cents } from "@/lib/posting";
 
@@ -44,7 +46,11 @@ export async function snapshot(entity: string, name: string, owner: string): Pro
       query(collection(db, "entities", entity, key), where("ownerId", "==", owner)),
     );
     collections[key] = rows.docs
-      .filter((d) => key !== "controls" || d.get("kind") !== "access")
+      .filter((d) => {
+        if (key !== "controls") return true;
+        const k = String(d.get("kind") ?? "");
+        return k !== "access" && !isInternalSyncControlKind(k);
+      })
       .map((d) => ({ id: d.id, data: d.data() }));
   }
   return { version: 2, entity, name, owner, created: new Date().toISOString(), collections };
@@ -94,6 +100,7 @@ export function checkArchive(a: Archive, uid: string) {
   }
 }
 export async function restore(a: Archive, uid: string) {
+  assertOnlineForWrite("restaurar backup");
   checkArchive(a, uid);
   const e = "ent_" + crypto.randomUUID();
   const target = doc(db, "entities", e);

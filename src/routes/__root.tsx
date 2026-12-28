@@ -11,7 +11,6 @@ import {
 import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
-import { reportLovableError } from "../lib/lovable-error-reporting";
 import { onAuthStateChanged } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { Toaster } from "@/components/ui/sonner";
@@ -78,7 +77,6 @@ function ErrorComponent({ error, reset }: ErrorComponentProps) {
       return;
     }
     console.error(error);
-    reportLovableError(error, { boundary: "tanstack_root_error_component" });
   }, [error, isChunkError]);
 
   return (
@@ -126,22 +124,20 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "Controle Financeiro" },
+      { title: "Prisma Contábil" },
       {
         name: "description",
         content:
-          "Gestão contábil e financeira por partidas dobradas: extratos, classificação, lançamentos, balancete e DRE.",
+          "Gestão contábil e financeira por partidas dobradas: extratos, conciliação, lançamentos, balancete e DRE.",
       },
-      { name: "author", content: "Lovable" },
-      { property: "og:title", content: "Controle Financeiro" },
+      { property: "og:title", content: "Prisma Contábil" },
       {
         property: "og:description",
         content:
-          "Gestão contábil e financeira por partidas dobradas: extratos, classificação, lançamentos, balancete e DRE.",
+          "Gestão contábil e financeira por partidas dobradas: extratos, conciliação, lançamentos, balancete e DRE.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
-      { name: "twitter:site", content: "@Lovable" },
     ],
     links: [
       {
@@ -152,7 +148,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
       {
         rel: "stylesheet",
-        href: "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap",
+        href: "https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap",
       },
       { rel: "icon", href: "/favicon.ico", type: "image/x-icon" },
     ],
@@ -190,11 +186,16 @@ function RootComponent() {
     window.addEventListener("vite:preloadError", onPreloadError);
 
     let initialized = false;
+    let lastUid: string | null = null;
     const unsubscribe = onAuthStateChanged(auth, (user) => {
+      const nextUid = user?.uid ?? null;
       if (!initialized) {
         initialized = true;
+        lastUid = nextUid;
         return;
       }
+      if (nextUid === lastUid) return;
+      lastUid = nextUid;
       void router.invalidate();
       if (user) void queryClient.invalidateQueries();
       else queryClient.clear();

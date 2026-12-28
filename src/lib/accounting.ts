@@ -131,18 +131,108 @@ export function matchesClassificationRule(
   return true;
 }
 
+export interface CompiledClassificationRule<T extends RuleLike = RuleLike> {
+  rule: T;
+  normalizedPattern: string | null;
+  normalizedInstitution: string | null;
+}
+
+/**
+ * Sorts and pre-normalizes classification rules once so evaluating hundreds of
+ * pending statement rows runs in microseconds with zero redundant sorting or
+ * diacritic normalization.
+ */
+export function compileClassificationRules<T extends RuleLike>(
+  rules: readonly T[],
+  options?: {
+    includeInactive?: boolean | undefined;
+    bankAccount?: Pick<BankAccountLike, "id" | "institution_name"> | null | undefined;
+  },
+): CompiledClassificationRule<T>[] {
+  const includeInactive = options?.includeInactive ?? false;
+  const bankId = options?.bankAccount?.id ?? null;
+  const normalizedBankInst = options?.bankAccount
+    ? normalizeText(options.bankAccount.institution_name)
+    : null;
+
+  const ordered = [...rules]
+    .filter((r) => {
+      if (!includeInactive && !r.is_active) return false;
+      if (!r.set_category_id && !r.set_contact_id && !r.set_reference) return false;
+      if (bankId && r.bank_account_id && r.bank_account_id !== bankId) return false;
+      if (normalizedBankInst !== null && r.institution_name) {
+        const targetInst = normalizeText(r.institution_name);
+        if (!normalizedBankInst.includes(targetInst)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name, "pt-BR"));
+
+  return ordered.map((rule) => {
+    const rawPattern = rule.pattern && rule.pattern.trim().length > 0 ? rule.pattern : null;
+    const normalizedPattern = rawPattern ? normalizeText(rawPattern) : null;
+    const normalizedInstitution = rule.institution_name
+      ? normalizeText(rule.institution_name)
+      : null;
+    return {
+      rule,
+      normalizedPattern,
+      normalizedInstitution,
+    };
+  });
+}
+
+export function findCompiledMatchingRule<T extends RuleLike>(
+  compiledRules: readonly CompiledClassificationRule<T>[],
+  txn: Pick<FinancialTxnLike, "bank_account_id" | "description" | "reference" | "amount">,
+  normalizedBankInst: string | null,
+): T | null {
+  if (compiledRules.length === 0) return null;
+
+  const direction: "in" | "out" = txn.amount >= 0 ? "in" : "out";
+  const absAmount = Math.abs(txn.amount);
+  let normalizedHay: string | null = null;
+  let normalizedDesc: string | null = null;
+
+  for (const entry of compiledRules) {
+    const { rule, normalizedPattern, normalizedInstitution } = entry;
+    if (rule.bank_account_id && rule.bank_account_id !== txn.bank_account_id) continue;
+    if (normalizedInstitution !== null) {
+      if (!(normalizedBankInst ?? "").includes(normalizedInstitution)) continue;
+    }
+    if (rule.direction && rule.direction !== direction) continue;
+    if (rule.min_amount !== null && absAmount < rule.min_amount) continue;
+    if (rule.max_amount !== null && absAmount > rule.max_amount) continue;
+
+    if (rule.pattern && rule.pattern.trim().length > 0) {
+      if (!normalizedPattern) continue;
+      if (rule.match_type === "equals") {
+        if (normalizedDesc === null) normalizedDesc = normalizeText(txn.description);
+        if (normalizedDesc !== normalizedPattern) continue;
+      } else {
+        if (normalizedHay === null) {
+          normalizedHay = normalizeText(`${txn.description} ${txn.reference ?? ""}`);
+        }
+        if (rule.match_type === "contains" && !normalizedHay.includes(normalizedPattern)) continue;
+        if (rule.match_type === "starts_with" && !normalizedHay.startsWith(normalizedPattern))
+          continue;
+      }
+    }
+
+    return rule;
+  }
+
+  return null;
+}
+
 export function findMatchingRule<T extends RuleLike>(
   rules: readonly T[],
   txn: Pick<FinancialTxnLike, "bank_account_id" | "description" | "reference" | "amount">,
   bankAccount: Pick<BankAccountLike, "institution_name"> | null,
 ): T | null {
-  const ordered = [...rules]
-    .filter((r) => r.is_active)
-    .sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name, "pt-BR"));
-  for (const rule of ordered) {
-    if (matchesClassificationRule(rule, txn, bankAccount)) return rule;
-  }
-  return null;
+  const compiled = compileClassificationRules(rules);
+  const normalizedBankInst = bankAccount ? normalizeText(bankAccount.institution_name) : null;
+  return findCompiledMatchingRule(compiled, txn, normalizedBankInst);
 }
 
 export function detectTransferPairs<T extends FinancialTxnLike>(

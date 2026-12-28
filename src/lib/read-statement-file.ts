@@ -7,10 +7,60 @@ import {
 } from "./statement-import";
 import { normalizeXlsxZipBuffer } from "./xlsx-zip-fix";
 
+export interface StatementSheetData {
+  name: string;
+  grid: string[][];
+}
+
 export interface LoadedStatementFile extends RawStatementInput {
   fileName: string;
   fileSha256: string;
   sizeBytes: number;
+  sheets?: StatementSheetData[];
+  activeSheetName?: string;
+}
+
+/** Switches the active Excel sheet on an already-loaded statement file. */
+export function selectStatementSheet(
+  file: LoadedStatementFile,
+  sheetName: string,
+): LoadedStatementFile {
+  const sheet = file.sheets?.find((s) => s.name === sheetName);
+  if (!sheet) return file;
+  const totalSheets = file.sheets?.length ?? 1;
+  return {
+    ...file,
+    activeSheetName: sheet.name,
+    grid: sheet.grid,
+    notes:
+      totalSheets > 1
+        ? [`Aba ativa: "${sheet.name}" (${totalSheets} abas disponíveis na planilha).`]
+        : [],
+  };
+}
+
+/** Parses all sheets of an XLS/XLSX workbook buffer into trimmed string grids. */
+export async function parseWorkbookSheetsFromBuffer(
+  buffer: ArrayBuffer,
+): Promise<StatementSheetData[]> {
+  const XLSX = await import("xlsx");
+  const normalized = normalizeXlsxZipBuffer(buffer);
+  const book = XLSX.read(normalized, { type: "array" });
+  const sheets: StatementSheetData[] = [];
+  for (const name of book.SheetNames) {
+    const sheet = book.Sheets[name];
+    if (!sheet) continue;
+    const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1,
+      raw: false,
+      defval: "",
+    });
+    const grid = raw
+      .map((r) => r.map((c) => String(c ?? "").trim()))
+      .filter((r) => r.some((c) => c !== ""));
+    sheets.push({ name, grid });
+  }
+  return sheets;
 }
 
 function pdfItemsToChronologicalLines(items: readonly PdfTextItem[]): string[] {
@@ -103,31 +153,22 @@ export async function readStatementFile(file: File): Promise<LoadedStatementFile
   }
 
   if (lower.endsWith(".xlsx") || lower.endsWith(".xls")) {
-    const XLSX = await import("xlsx");
-    const normalized = normalizeXlsxZipBuffer(buffer);
-    const book = XLSX.read(normalized, { type: "array" });
-    const sheetName = book.SheetNames[0];
-    const sheet = sheetName ? book.Sheets[sheetName] : undefined;
-    if (!sheet) throw new Error("A planilha está vazia.");
-    const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-      header: 1,
-      raw: false,
-      defval: "",
-    });
-    const grid = raw
-      .map((r) => r.map((c) => String(c ?? "").trim()))
-      .filter((r) => r.some((c) => c !== ""));
+    const sheets = await parseWorkbookSheetsFromBuffer(buffer);
+    if (sheets.length === 0) throw new Error("A planilha está vazia.");
+    const defaultSheet = sheets.find((s) => s.grid.length > 0) ?? sheets[0]!;
     const format: StatementFormat = lower.endsWith(".xls") ? "xls" : "xlsx";
     const notes =
-      book.SheetNames.length > 1
-        ? [`Foi lida a primeira aba ("${sheetName}") de ${book.SheetNames.length}.`]
+      sheets.length > 1
+        ? [`Aba ativa: "${defaultSheet.name}" (${sheets.length} abas disponíveis na planilha).`]
         : [];
     return {
       fileName: file.name,
       fileSha256,
       sizeBytes: file.size,
       format,
-      grid,
+      grid: defaultSheet.grid,
+      sheets,
+      activeSheetName: defaultSheet.name,
       notes,
     };
   }

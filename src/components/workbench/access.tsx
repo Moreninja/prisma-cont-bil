@@ -4,11 +4,14 @@ import { controlRef } from "@/integrations/firebase/controls";
 import { listChartAccounts } from "@/integrations/firebase/db";
 import { listJournalEntries, listJournalEntryLines } from "@/integrations/firebase/accounting-db";
 import { balances, ledger } from "@/lib/books";
-import { Grid, field, record, type Props } from "./shared";
+import { SYNTHETIC_TABLE_ROW_CLASS } from "@/lib/account-styles";
+import { toast } from "sonner";
+import { ConfirmDialog, Grid, field, record, type Props } from "./shared";
 
 export function Access({ x }: Props) {
   const [report, set] = useState<ReturnType<typeof balances>>([]);
   const [source, label] = useState("");
+  const [pendingGrantUid, setPendingGrantUid] = useState<string | null>(null);
   const grants = x.items.filter((r) => r.kind === "access" && r.data["enabled"] === "yes");
   return (
     <section>
@@ -24,13 +27,12 @@ export function Access({ x }: Props) {
         onSubmit={(e) => {
           e.preventDefault();
           const id = field(new FormData(e.currentTarget), "uid");
-          if (id === x.u || !confirm("Autorizar consulta contábil ao UID " + id + "?")) return;
-          void x.run(() =>
-            x.save(
-              [record("access", x.entity.name, "", 0, { enabled: "yes", uid: id }, "access_" + id)],
-              "Autorização de consulta",
-            ),
-          );
+          if (!id) return;
+          if (id === x.u) {
+            toast.info("Você já é o titular desta entidade.");
+            return;
+          }
+          setPendingGrantUid(id);
         }}
       >
         <label>
@@ -39,6 +41,39 @@ export function Access({ x }: Props) {
         </label>
         <button>Autorizar leitura</button>
       </form>
+      <ConfirmDialog
+        open={pendingGrantUid !== null}
+        title="Autorizar consulta contábil"
+        description={`Conceder acesso de leitura ao plano de contas e ao Diário completo da entidade "${x.entity.name}" para o UID "${pendingGrantUid ?? ""}"? Essa pessoa não poderá editar registros e o acesso pode ser revogado a qualquer momento.`}
+        confirmLabel="Autorizar leitura"
+        busy={x.busy}
+        onCancel={() => setPendingGrantUid(null)}
+        onConfirm={() => {
+          const id = pendingGrantUid;
+          if (!id) return;
+          void x
+            .run(
+              () =>
+                x.save(
+                  [
+                    record(
+                      "access",
+                      x.entity.name,
+                      "",
+                      0,
+                      { enabled: "yes", uid: id },
+                      "access_" + id,
+                    ),
+                  ],
+                  "Autorização de consulta",
+                ),
+              "Acesso de leitura autorizado",
+            )
+            .then((status) => {
+              if (status === "done") setPendingGrantUid(null);
+            });
+        }}
+      />
       {grants.map((r) => (
         <div key={r.id}>
           {r.data["uid"]}{" "}
@@ -107,6 +142,11 @@ export function Access({ x }: Props) {
               r.credit,
               r.balance,
             ])}
+            rowClassName={(i) =>
+              report[i]?.account.account_type === "synthetic"
+                ? SYNTHETIC_TABLE_ROW_CLASS
+                : undefined
+            }
           />
         </>
       )}

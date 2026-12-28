@@ -1,32 +1,37 @@
-<!-- LOVABLE:BEGIN -->
+# Prisma Contábil — Diretrizes do Repositório
 
-> [!IMPORTANT]
-> This project is connected to [Lovable](https://lovable.dev). Avoid rewriting
-> published git history — force pushing, or rebasing/amending/squashing commits
-> that are already pushed — as it rewrites history on Lovable's side and the
-> user will likely lose their project history.
->
-> Commits you push to the connected branch sync back to Lovable and show up in
-> the editor, so keep the branch in a working state.
+## Fluxo de desenvolvimento e stack
+- **Ambiente**: desenvolvimento conduzido com **Google AI Studio** (app/frontend/integração) e **ChatGPT** (apoio de backend/regras/revisões). Este projeto **não usa mais Lovable, Supabase nem Drizzle**.
+- **Stack**: React 19, TypeScript (`strict` + `exactOptionalPropertyTypes`), Vite 8, TanStack Start / TanStack Router / TanStack Query, Tailwind CSS v4 e shadcn/ui.
+- **Pacotes**: use exclusivamente **`npm`** e mantenha **`package-lock.json`** atualizado (Node `>=20`, npm `>=10`). Não adicione `bun.lock`, `pnpm-lock.yaml` ou `yarn.lock`.
+- **Arquivos gerados**: não edite manualmente arquivos gerados automaticamente (ex.: `src/routeTree.gen.ts`).
 
-## What Lovable manages
+## Backend e Firebase
+- **Backend real**: **Firebase Authentication (Google)** + **Cloud Firestore** (configurado em `firebase-applet-config.json`, `firebase.json`, `firestore.rules` e `firestore.indexes.json`).
+- **Banco Firestore**: sempre inicialize com `firestoreDatabaseId` explícito de `firebase-applet-config.json` (nunca dependa de `(default)`).
+- **Segurança e segredos**: nunca versione `.env` ou segredos no repositório. O `.gitignore` ignora `.env*` mantendo apenas `!.env.example` (somente placeholders sem valores reais).
+- **Regras do Firestore**: qualquer alteração em `firestore.rules` deve manter o princípio do menor privilégio, passar pelo ESLint de regras de segurança e pelos testes (`src/test/firestore.rules.test.ts`), e ser revisada antes de publicar.
 
-Rules outside this block are the project's own. Change the pieces below in
-Lovable, not by hand. With the [Lovable MCP](https://mcp.lovable.dev)
-connected, `send_message` asks Lovable to do it; otherwise ask the user to
-use the editor.
+## Regras de integridade contábil e de interface
+- **Partidas dobradas em centavos inteiros**: todo cálculo monetário usa centavos inteiros (`cents`), garantindo `Débito === Crédito`, estornos auditáveis e respeito a períodos fechados.
+- **Preservação de dados existentes**: nunca apague nem migre destrutivamente registros existentes no Firestore sem autorização explícita do usuário.
+- **Feedback honesto**:
+  - Não use `window.alert()`, `window.confirm()` ou `window.prompt()`; use diálogos próprios (`ConfirmDialog` / `PromptDialog`).
+  - Nenhuma ação pode exibir toast de sucesso antes da gravação confirmada (com releitura/verificação em operações críticas) e invalidação do cache.
+  - Ações bloqueadas (ocupado ou sem permissão de edição) devem avisar o usuário em vez de falhar em silêncio.
+- **Erro ≠ estado vazio**: falhas de leitura no Firestore devem exibir estado de erro (`QueryErrorState` / `role="alert"`) com ação **"Tentar novamente"**, nunca mensagens de "nenhum registro encontrado".
+- **Títulos, extratos e plano de contas**:
+  - Títulos a pagar/receber exigem conta transitória configurada, geram provisão contábil na competência, liquidam contra a transitória sem duplicidade e estornam provisões em cancelamento/exclusão/edição.
+  - Movimentações já contabilizadas isoladamente não podem ser vinculadas a títulos provisionados sem estorno prévio.
+  - Movimentações bancárias conciliadas, contabilizadas ou vinculadas não podem ser marcadas como ignoradas.
+  - Contas novas ou importadas no plano de contas devem manter coerência entre grupo/código, conta pai e natureza.
+  - Cards de resumo devem refletir os filtros ativos da tela, e filtros de período devem validar datas calendário sem lançar exceções.
 
-- **Database.** Do not add or edit `supabase/migrations/` or `drizzle/`.
-  Ask Lovable to change the schema.
-- **Generated files.** Do not edit a file whose header says it is automatically
-  generated.
-- **AI gateway.** Keep model calls on Lovable's gateway, and keep
-  `LOVABLE_API_KEY` out of browser code.
-- **Connectors.** Lovable provides native connectors. `list_connectors` shows
-  which are enabled; `add_connector` only returns the dashboard link. When a
-  connector is enabled, calls go through the connector gateway and need
-  `LOVABLE_API_KEY`. When Lovable does not provide one, users can bring their
-  own key and store it in Secrets.
-- **Secrets.** Lovable manages them. Do not put secret values in the repo.
-
-<!-- LOVABLE:END -->
+## Validação obrigatória antes de concluir alterações
+Execute sempre:
+```bash
+npm test
+npx tsc --noEmit
+npm run lint
+npm run build
+```

@@ -16,15 +16,28 @@ import {
   X,
 } from "lucide-react";
 import { useEntity } from "@/hooks/use-entity";
-import { useBankAccounts } from "@/hooks/use-cadastros";
+import { usePeriod } from "@/hooks/use-period";
+import { useAccounts, useBankAccounts } from "@/hooks/use-cadastros";
 import {
-  extratosKeys,
-  useBankTransactions,
+  useBankTransactionsInfinite,
+  useBankTransactionsScoped,
   useImportBatches,
   type BankTransaction,
 } from "@/hooks/use-extratos";
 import { deleteBankTransaction, updateBankTransaction } from "@/integrations/firebase/db";
-import { formatDate, formatMoney, friendlyError, normalizeText } from "@/lib/format";
+import { DEFAULT_PAGE_SIZE } from "@/integrations/firebase/query-utils";
+import { patchItemInFlatAndPagedCaches } from "@/lib/query-cache-patch";
+import { cents } from "@/lib/posting";
+import { compileSearchQuery, matchesSearchQuery } from "@/lib/amount-search";
+import { formatDate, formatMoney, friendlyError } from "@/lib/format";
+import {
+  getBankLedgerDisplayName,
+  getBankSearchText,
+  getBankSecondaryMeta,
+  getBankSelectorLabel,
+} from "@/lib/bank-display";
+import { QueryErrorState } from "@/components/query-error-state";
+import { PeriodFilterBar } from "@/components/period-filter-bar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -72,7 +85,7 @@ import {
 } from "@/components/ui/alert-dialog";
 
 const ALL = "__all__";
-const PAGE_SIZE = 100;
+const PAGE_SIZE = DEFAULT_PAGE_SIZE;
 
 const STATUS_META: Record<
   BankTransaction["processing_status"],
@@ -97,17 +110,75 @@ export function BankStatementsPage({
   const queryClient = useQueryClient();
 
   const { data: bankAccounts = [] } = useBankAccounts(entity.id);
-  const { data: batches = [] } = useImportBatches(entity.id);
-  const { data: transactions = [], isLoading } = useBankTransactions(entity.id);
+  const { data: accounts = [] } = useAccounts(entity.id);
+  const { data: batches = [], isFetched: batchesFetched } = useImportBatches(entity.id);
 
   const [bankFilter, setBankFilter] = useState<string>(initialBankAccountId || ALL);
   const [batchFilter, setBatchFilter] = useState<string>(initialBatchId || ALL);
   const [directionFilter, setDirectionFilter] = useState<string>(ALL);
   const [statusFilter, setStatusFilter] = useState<string>(ALL);
-  const [startDate, setStartDate] = useState<string>("");
-  const [endDate, setEndDate] = useState<string>("");
+  const period = usePeriod(entity.id);
   const [searchText, setSearchText] = useState<string>("");
-  const [page, setPage] = useState(1);
+
+  const confirmedBatchIds = useMemo(
+    () =>
+      batchesFetched
+        ? new Set(batches.filter((b) => b.status === "confirmed").map((b) => b.id))
+        : undefined,
+    [batches, batchesFetched],
+  );
+
+  const queryScope = useMemo(
+    () => ({
+      bankAccountId: bankFilter !== ALL ? bankFilter : undefined,
+      batchId: batchFilter !== ALL ? batchFilter : undefined,
+      startDate: period.start,
+      endDate: period.end,
+      confirmedBatchIds,
+    }),
+    [bankFilter, batchFilter, period.start, period.end, confirmedBatchIds],
+  );
+
+  const isFullPeriodSearch = searchText.trim().length > 0;
+  const [searchVisibleLimit, setSearchVisibleLimit] = useState(PAGE_SIZE);
+
+  const {
+    data: pagedData,
+    isLoading: pagedLoading,
+    isError: pagedError,
+    error: pagedErr,
+    refetch: refetchPaged,
+    hasNextPage: pagedHasNextPage,
+    fetchNextPage: fetchPagedNextPage,
+    isFetchingNextPage: pagedFetchingNext,
+  } = useBankTransactionsInfinite(entity.id, queryScope, {
+    pageSize: PAGE_SIZE,
+    enabled: batchesFetched && !isFullPeriodSearch,
+  });
+
+  const {
+    data: scopedSearchData = [],
+    isLoading: scopedLoading,
+    isError: scopedError,
+    error: scopedErr,
+    refetch: refetchScoped,
+  } = useBankTransactionsScoped(entity.id, queryScope, {
+    enabled: batchesFetched && isFullPeriodSearch,
+  });
+
+  const isLoading = isFullPeriodSearch ? scopedLoading : pagedLoading;
+  const isError = isFullPeriodSearch ? scopedError : pagedError;
+  const error = isFullPeriodSearch ? scopedErr : pagedErr;
+  const refetch = isFullPeriodSearch ? refetchScoped : refetchPaged;
+
+  const transactions = useMemo(
+    () =>
+      isFullPeriodSearch ? scopedSearchData : (pagedData?.pages.flatMap((p) => p.items) ?? []),
+    [isFullPeriodSearch, scopedSearchData, pagedData],
+  );
+  const serverTotalCount = isFullPeriodSearch
+    ? scopedSearchData.length
+    : (pagedData?.pages[0]?.totalCount ?? null);
 
   const [editingNoteTxn, setEditingNoteTxn] = useState<BankTransaction | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
@@ -117,14 +188,13 @@ export function BankStatementsPage({
   const [deleteBusy, setDeleteBusy] = useState(false);
 
   const bankById = useMemo(() => new Map(bankAccounts.map((b) => [b.id, b])), [bankAccounts]);
+  const accountById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
 
   const hasActiveFilter =
     bankFilter !== ALL ||
     batchFilter !== ALL ||
     directionFilter !== ALL ||
     statusFilter !== ALL ||
-    Boolean(startDate) ||
-    Boolean(endDate) ||
     Boolean(searchText.trim());
 
   const clearFilters = () => {
@@ -132,26 +202,24 @@ export function BankStatementsPage({
     setBatchFilter(ALL);
     setDirectionFilter(ALL);
     setStatusFilter(ALL);
-    setStartDate("");
-    setEndDate("");
     setSearchText("");
-    setPage(1);
+    setSearchVisibleLimit(PAGE_SIZE);
   };
 
   const filtered = useMemo(() => {
-    const q = normalizeText(searchText);
+    const compiled = compileSearchQuery(searchText);
     return transactions.filter((t) => {
       if (bankFilter !== ALL && t.bank_account_id !== bankFilter) return false;
       if (batchFilter !== ALL && t.batch_id !== batchFilter) return false;
       if (directionFilter !== ALL && t.direction !== directionFilter) return false;
       if (statusFilter !== ALL && t.processing_status !== statusFilter) return false;
-      if (startDate && t.txn_date < startDate) return false;
-      if (endDate && t.txn_date > endDate) return false;
-      if (q) {
-        const hay = normalizeText(
-          `${t.original_description} ${t.original_history ?? ""} ${t.complement ?? ""} ${t.external_id ?? ""} ${t.notes ?? ""}`,
-        );
-        if (!hay.includes(q)) return false;
+      if (t.txn_date < period.start || t.txn_date > period.end) return false;
+      if (compiled.raw) {
+        const bankSearch = getBankSearchText(bankById.get(t.bank_account_id), accountById);
+        const text = `${formatDate(t.txn_date)} ${t.original_description} ${t.original_history ?? ""} ${t.complement ?? ""} ${t.external_id ?? ""} ${t.notes ?? ""} ${bankSearch}`;
+        const signedCents =
+          t.bank_balance !== null ? [cents(t.amount), cents(t.bank_balance)] : [cents(t.amount)];
+        if (!matchesSearchQuery(compiled, { text, signedCents })) return false;
       }
       return true;
     });
@@ -161,9 +229,11 @@ export function BankStatementsPage({
     batchFilter,
     directionFilter,
     statusFilter,
-    startDate,
-    endDate,
+    period.start,
+    period.end,
     searchText,
+    bankById,
+    accountById,
   ]);
 
   const summary = useMemo(() => {
@@ -171,9 +241,9 @@ export function BankStatementsPage({
     let outCents = 0;
     for (const t of filtered) {
       if (t.processing_status === "ignored") continue;
-      const cents = Math.round(t.amount * 100);
-      if (cents >= 0) inCents += cents;
-      else outCents += Math.abs(cents);
+      const amtCents = Math.round(t.amount * 100);
+      if (amtCents >= 0) inCents += amtCents;
+      else outCents += Math.abs(amtCents);
     }
     const latestWithBalance = filtered.find((t) => t.bank_balance !== null);
     return {
@@ -189,12 +259,43 @@ export function BankStatementsPage({
     };
   }, [filtered, bankFilter, bankById, entity.functionalCurrency]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const currentPage = Math.min(page, totalPages);
   const pageRows = useMemo(
-    () => filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
-    [filtered, currentPage],
+    () => (isFullPeriodSearch ? filtered.slice(0, searchVisibleLimit) : filtered),
+    [isFullPeriodSearch, filtered, searchVisibleLimit],
   );
+  const hasNextPage = isFullPeriodSearch
+    ? searchVisibleLimit < filtered.length
+    : Boolean(pagedHasNextPage);
+  const isFetchingNextPage = isFullPeriodSearch ? false : pagedFetchingNext;
+  const fetchNextPage = () => {
+    if (isFullPeriodSearch) {
+      setSearchVisibleLimit((prev) => prev + PAGE_SIZE);
+      return Promise.resolve();
+    }
+    return fetchPagedNextPage();
+  };
+
+  const patchTxnInCaches = (
+    txnId: string,
+    updater: (item: BankTransaction) => BankTransaction | null,
+  ) => {
+    patchItemInFlatAndPagedCaches<BankTransaction>(
+      queryClient,
+      "bank-transactions",
+      "bank-transactions-page",
+      entity.id,
+      txnId,
+      updater,
+    );
+    patchItemInFlatAndPagedCaches<BankTransaction>(
+      queryClient,
+      "bank-transactions-scoped",
+      "bank-transactions-page",
+      entity.id,
+      txnId,
+      updater,
+    );
+  };
 
   const changeStatus = async (
     txn: BankTransaction,
@@ -202,7 +303,7 @@ export function BankStatementsPage({
   ) => {
     try {
       await updateBankTransaction(entity.id, txn.id, { processingStatus });
-      await queryClient.invalidateQueries({ queryKey: extratosKeys.transactions(entity.id) });
+      patchTxnInCaches(txn.id, (item) => ({ ...item, processing_status: processingStatus }));
       toast.success(`Situação alterada para ${STATUS_META[processingStatus].label}.`);
     } catch (err) {
       toast.error(friendlyError(err, "Não foi possível atualizar a situação."));
@@ -219,7 +320,8 @@ export function BankStatementsPage({
     setNoteBusy(true);
     try {
       await updateBankTransaction(entity.id, editingNoteTxn.id, { notes: noteDraft });
-      await queryClient.invalidateQueries({ queryKey: extratosKeys.transactions(entity.id) });
+      const trimmed = noteDraft.trim() || null;
+      patchTxnInCaches(editingNoteTxn.id, (item) => ({ ...item, notes: trimmed }));
       toast.success("Observação salva.");
       setEditingNoteTxn(null);
     } catch (err) {
@@ -234,7 +336,7 @@ export function BankStatementsPage({
     setDeleteBusy(true);
     try {
       await deleteBankTransaction(entity.id, deletingTxn.id);
-      await queryClient.invalidateQueries({ queryKey: extratosKeys.transactions(entity.id) });
+      patchTxnInCaches(deletingTxn.id, () => null);
       toast.success("Movimento removido do extrato.");
       setDeletingTxn(null);
     } catch (err) {
@@ -245,14 +347,18 @@ export function BankStatementsPage({
   };
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold">Extratos Bancários</h1>
+    <div className="mx-auto max-w-6xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-foreground">
+            Extratos Bancários
+          </h1>
           <p className="text-sm text-muted-foreground">
             {transactions.length === 0
-              ? "Nenhum movimento bancário importado ainda."
-              : `${filtered.length} de ${transactions.length} movimento(s) exibido(s).`}
+              ? "Nenhum movimento bancário encontrado no período."
+              : serverTotalCount !== null && serverTotalCount > transactions.length
+                ? `${filtered.length} exibido(s) · ${transactions.length} carregado(s) de ${serverTotalCount} no período.`
+                : `${filtered.length} de ${transactions.length} movimento(s) exibido(s).`}
           </p>
         </div>
         <Button size="sm" asChild>
@@ -324,9 +430,9 @@ export function BankStatementsPage({
                 value={searchText}
                 onChange={(e) => {
                   setSearchText(e.target.value);
-                  setPage(1);
+                  setSearchVisibleLimit(PAGE_SIZE);
                 }}
-                placeholder="Descrição, histórico ou ID da operação..."
+                placeholder="Descrição, histórico, ID ou valor (ex.: 4.000,00)..."
                 className="pl-8"
               />
             </div>
@@ -334,13 +440,7 @@ export function BankStatementsPage({
 
           <div>
             <Label className="text-xs text-muted-foreground">Conta bancária</Label>
-            <Select
-              value={bankFilter}
-              onValueChange={(v) => {
-                setBankFilter(v);
-                setPage(1);
-              }}
-            >
+            <Select value={bankFilter} onValueChange={setBankFilter}>
               <SelectTrigger className="mt-1">
                 <SelectValue />
               </SelectTrigger>
@@ -348,7 +448,7 @@ export function BankStatementsPage({
                 <SelectItem value={ALL}>Todas as contas</SelectItem>
                 {bankAccounts.map((b) => (
                   <SelectItem key={b.id} value={b.id}>
-                    {b.institution_name} · {b.name}
+                    {getBankSelectorLabel(b, accountById)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -357,13 +457,7 @@ export function BankStatementsPage({
 
           <div>
             <Label className="text-xs text-muted-foreground">Tipo</Label>
-            <Select
-              value={directionFilter}
-              onValueChange={(v) => {
-                setDirectionFilter(v);
-                setPage(1);
-              }}
-            >
+            <Select value={directionFilter} onValueChange={setDirectionFilter}>
               <SelectTrigger className="mt-1">
                 <SelectValue />
               </SelectTrigger>
@@ -375,41 +469,25 @@ export function BankStatementsPage({
             </Select>
           </div>
 
-          <div>
-            <Label className="text-xs text-muted-foreground">Data inicial</Label>
-            <Input
-              type="date"
-              value={startDate}
-              onChange={(e) => {
-                setStartDate(e.target.value);
-                setPage(1);
-              }}
+          <div className="sm:col-span-2 lg:col-span-3">
+            <Label className="text-xs text-muted-foreground">Período</Label>
+            <PeriodFilterBar
+              variant="toolbar"
               className="mt-1"
-            />
-          </div>
-
-          <div>
-            <Label className="text-xs text-muted-foreground">Data final</Label>
-            <Input
-              type="date"
-              value={endDate}
-              onChange={(e) => {
-                setEndDate(e.target.value);
-                setPage(1);
-              }}
-              className="mt-1"
+              startInput={period.startInput}
+              endInput={period.endInput}
+              dateError={period.dateError}
+              activePreset={period.activePreset}
+              onStartChange={period.setStart}
+              onEndChange={period.setEnd}
+              onApplyPreset={period.applyPreset}
+              onRestoreValid={period.restoreValid}
             />
           </div>
 
           <div className="sm:col-span-2 lg:col-span-3">
             <Label className="text-xs text-muted-foreground">Lote de importação</Label>
-            <Select
-              value={batchFilter}
-              onValueChange={(v) => {
-                setBatchFilter(v);
-                setPage(1);
-              }}
-            >
+            <Select value={batchFilter} onValueChange={setBatchFilter}>
               <SelectTrigger className="mt-1">
                 <SelectValue />
               </SelectTrigger>
@@ -426,13 +504,7 @@ export function BankStatementsPage({
 
           <div className="lg:col-span-2">
             <Label className="text-xs text-muted-foreground">Situação</Label>
-            <Select
-              value={statusFilter}
-              onValueChange={(v) => {
-                setStatusFilter(v);
-                setPage(1);
-              }}
-            >
+            <Select value={statusFilter} onValueChange={setStatusFilter}>
               <SelectTrigger className="mt-1">
                 <SelectValue />
               </SelectTrigger>
@@ -463,6 +535,12 @@ export function BankStatementsPage({
             Carregando extratos...
           </CardContent>
         </Card>
+      ) : isError ? (
+        <QueryErrorState
+          error={error}
+          title="Não foi possível carregar os extratos bancários"
+          onRetry={() => void refetch()}
+        />
       ) : transactions.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center gap-3 py-12 text-center">
@@ -518,8 +596,11 @@ export function BankStatementsPage({
                               style={{ backgroundColor: bank.color }}
                             />
                           )}
-                          <span className="truncate font-medium">
-                            {bank ? `${bank.institution_name} · ${bank.name}` : "Conta"}
+                          <span
+                            className="truncate font-medium"
+                            title={getBankSecondaryMeta(bank, accountById) ?? undefined}
+                          >
+                            {getBankLedgerDisplayName(bank, accountById)}
                           </span>
                         </div>
                       </TableCell>
@@ -615,31 +696,23 @@ export function BankStatementsPage({
             </Table>
           </div>
 
-          {totalPages > 1 && (
-            <div className="flex items-center justify-between border-t px-4 py-2.5 text-xs text-muted-foreground">
-              <span>
-                Página {currentPage} de {totalPages} ({filtered.length} movimentos)
-              </span>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={currentPage <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                >
-                  Anterior
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={currentPage >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                >
-                  Próxima
-                </Button>
-              </div>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5 text-xs text-muted-foreground">
+            <span>
+              Carregados {transactions.length}
+              {serverTotalCount !== null ? ` de ${serverTotalCount}` : ""} movimento(s) no período
+              {filtered.length !== transactions.length ? ` (${filtered.length} no filtro)` : ""}
+            </span>
+            {hasNextPage && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isFetchingNextPage}
+                onClick={() => void fetchNextPage()}
+              >
+                {isFetchingNextPage ? "Carregando mais..." : `Carregar mais (${PAGE_SIZE})`}
+              </Button>
+            )}
+          </div>
         </Card>
       )}
 

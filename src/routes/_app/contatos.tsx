@@ -1,5 +1,7 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { Workbench } from "@/components/workbench/workbench";
+import { createFileRoute, redirect } from "@tanstack/react-router";
+
 export const Route = createFileRoute("/_app/contatos")({
-  component: () => <Workbench page="contatos" title="Clientes e fornecedores" />,
+  beforeLoad: () => {
+    throw redirect({ to: "/dashboard" });
+  },
 });

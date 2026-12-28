@@ -1,9 +1,7 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { Workbench } from "@/components/workbench/workbench";
+import { createFileRoute, redirect } from "@tanstack/react-router";
+
 export const Route = createFileRoute("/_app/razao")({
-  validateSearch: (s: Record<string, unknown>) =>
-    ({ account: typeof s["account"] === "string" ? s["account"] : undefined }) as {
-      account?: string | undefined;
-    },
-  component: () => <Workbench page="razao" title="Razão" />,
+  beforeLoad: () => {
+    throw redirect({ to: "/dashboard" });
+  },
 });

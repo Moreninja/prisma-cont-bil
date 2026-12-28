@@ -1,9 +1,13 @@
 import {
   CODE_RE,
+  allowedNaturesForCode,
   compareCodes,
   codeSegments,
   expectedLevel,
+  expectedNatureForCode,
   expectedParentCode,
+  isAllowedChildNature,
+  natureLabel,
   type AccountType,
 } from "./accounts";
 
@@ -42,6 +46,7 @@ export type IssueKind =
   | "parent_missing"
   | "parent_not_synthetic"
   | "invalid_nature"
+  | "nature_mismatch"
   | "missing_currency"
   | "numbering_gap";
 
@@ -241,19 +246,50 @@ export function analyzeChartImport(
       );
     }
 
+    const parentIndex = impliedParent ? firstByCode.get(impliedParent) : undefined;
+    const parentNature = parentIndex === undefined ? "" : (rows[parentIndex]?.nature.trim() ?? "");
+    const expectedByGroup = expectedNatureForCode(code);
+    const allowedByGroup = allowedNaturesForCode(code);
     if (!validNature(row.nature)) {
-      const parentIndex = impliedParent ? firstByCode.get(impliedParent) : undefined;
-      const parentNature =
-        parentIndex === undefined ? "" : (rows[parentIndex]?.nature.trim() ?? "");
-      const suggested = validNature(parentNature) ? parentNature : undefined;
+      const suggested = validNature(parentNature)
+        ? parentNature
+        : expectedByGroup !== null
+          ? String(expectedByGroup)
+          : undefined;
       add(
         i,
         "invalid_nature",
         "blocking",
-        `${code} está com natureza "${row.nature.trim()}"${suggested ? `; a conta superior usa ${suggested}` : ""}.`,
+        `${code} está com natureza "${row.nature.trim()}"${suggested ? `; esperado ${suggested} (${natureLabel(Number(suggested))})` : ""}.`,
         suggested ? ["suggest", "skip"] : ["skip"],
         { field: "nature", original: row.nature.trim(), ...(suggested ? { suggested } : {}) },
       );
+    } else {
+      const rowNatureNum = Number(row.nature.trim());
+      if (
+        impliedParent &&
+        validNature(parentNature) &&
+        !isAllowedChildNature({ code: impliedParent, nature: Number(parentNature) }, rowNatureNum)
+      ) {
+        add(
+          i,
+          "nature_mismatch",
+          "blocking",
+          `${code} está com natureza ${natureLabel(rowNatureNum)}, diferente da conta superior ${impliedParent} (${natureLabel(Number(parentNature))}).`,
+          ["suggest", "skip"],
+          { field: "nature", original: row.nature.trim(), suggested: parentNature },
+        );
+      } else if (allowedByGroup !== null && !allowedByGroup.includes(rowNatureNum)) {
+        const fallbackExpected = allowedByGroup[0] ?? expectedByGroup ?? 1;
+        add(
+          i,
+          "nature_mismatch",
+          "blocking",
+          `${code} pertence ao grupo ${codeSegments(code)[0]} (${allowedByGroup.map((n) => natureLabel(n)).join(" ou ")}), mas está com natureza ${natureLabel(rowNatureNum)}.`,
+          ["suggest", "skip"],
+          { field: "nature", original: row.nature.trim(), suggested: String(fallbackExpected) },
+        );
+      }
     }
 
     if (type === "analytic" && !/^[A-Za-z]{3}$/.test(row.currency.trim())) {

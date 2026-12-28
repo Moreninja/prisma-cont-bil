@@ -1,0 +1,7 @@
+{
+  "firestore": {
+    "database": "ai-studio-prismacontbil-13494214-6996-4122-a52d-38d8d9006cb1",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  }
+}

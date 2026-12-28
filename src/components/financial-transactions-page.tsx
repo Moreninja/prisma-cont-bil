@@ -4,15 +4,18 @@ import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import { useEntity } from "@/hooks/use-entity";
+import { usePeriod } from "@/hooks/use-period";
 import { keys, useAccounts, useBankAccounts, useCategories } from "@/hooks/use-cadastros";
-import { useBankTransactions } from "@/hooks/use-extratos";
+import { useBankTransactionsScoped } from "@/hooks/use-extratos";
 import {
   financeiroKeys,
   useClassificationRules,
-  useFinancialSplits,
-  useFinancialTransactions,
+  useFinancialSplitsByTxnIds,
+  useFinancialTransactionsScoped,
   type FinancialTransaction,
 } from "@/hooks/use-financeiro";
+import { clearCatalogCache } from "@/lib/catalog-cache";
+import { invalidateLedgerDerivedCaches, upsertRuleInCache } from "@/lib/query-cache-patch";
 import { saveCategory } from "@/integrations/firebase/db";
 import {
   applyRuleMatchesInBatch,
@@ -32,13 +35,17 @@ import {
   validateSplits,
   type FinancialSplitLike,
 } from "@/lib/accounting";
+import { cents } from "@/lib/posting";
+import { compileSearchQuery, matchesSearchQuery } from "@/lib/amount-search";
+import { formatDate, formatMoney, friendlyError, parseMoneyInput } from "@/lib/format";
 import {
-  formatDate,
-  formatMoney,
-  friendlyError,
-  normalizeText,
-  parseMoneyInput,
-} from "@/lib/format";
+  getBankLedgerDisplayName,
+  getBankSearchText,
+  getBankSecondaryMeta,
+  getBankSelectorLabel,
+} from "@/lib/bank-display";
+import { QueryErrorState } from "@/components/query-error-state";
+import { PeriodFilterBar } from "@/components/period-filter-bar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -81,6 +88,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { Progress } from "@/components/ui/progress";
 import { AccountCombobox } from "@/components/account-combobox";
+import { CategoryPicker } from "@/components/category-picker";
 import { toast } from "sonner";
 import {
   ArrowLeftRight,
@@ -172,23 +180,40 @@ export function FinancialTransactionsPage() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
-  const { data: txns = [], isLoading } = useFinancialTransactions(entity.id);
-  const { data: splits = [] } = useFinancialSplits(entity.id);
-  const { data: rules = [] } = useClassificationRules(entity.id);
-  const { data: bankTxns = [] } = useBankTransactions(entity.id);
-  const { data: bankAccounts = [] } = useBankAccounts(entity.id);
-  const { data: categories = [] } = useCategories(entity.id);
-  const { data: accounts = [] } = useAccounts(entity.id);
-
-  // Filters
+  // Filters (evaluated before data hooks so Firestore queries stay scoped to the active period/bank)
   const [search, setSearch] = useState("");
   const [bankFilter, setBankFilter] = useState("all");
   const [classFilter, setClassFilter] = useState("all");
   const [accFilter, setAccFilter] = useState("all");
   const [dirFilter, setDirFilter] = useState<"all" | "in" | "out">("all");
-  const [fromDate, setFromDate] = useState("");
-  const [toDate, setToDate] = useState("");
+  const period = usePeriod(entity.id);
   const [page, setPage] = useState(0);
+
+  const txnScope = useMemo(
+    () => ({
+      startDate: period.start,
+      endDate: period.end,
+      ...(bankFilter !== "all" ? { bankAccountId: bankFilter } : {}),
+    }),
+    [period.start, period.end, bankFilter],
+  );
+
+  const {
+    data: txns = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useFinancialTransactionsScoped(entity.id, txnScope);
+  const splitTxnIds = useMemo(() => txns.filter((t) => t.has_splits).map((t) => t.id), [txns]);
+  const { data: splits = [] } = useFinancialSplitsByTxnIds(entity.id, splitTxnIds, {
+    enabled: splitTxnIds.length > 0,
+  });
+  const { data: rules = [] } = useClassificationRules(entity.id);
+  const { data: bankTxns = [] } = useBankTransactionsScoped(entity.id, txnScope);
+  const { data: bankAccounts = [] } = useBankAccounts(entity.id);
+  const { data: categories = [] } = useCategories(entity.id);
+  const { data: accounts = [] } = useAccounts(entity.id);
 
   // Dialogs & busy flags
   const [busy, setBusy] = useState(false);
@@ -266,22 +291,21 @@ export function FinancialTransactionsPage() {
   );
 
   const filtered = useMemo(() => {
-    const q = normalizeText(search);
+    const compiled = compileSearchQuery(search);
     return txns.filter((t) => {
       if (bankFilter !== "all" && t.bank_account_id !== bankFilter) return false;
       if (classFilter !== "all" && t.classification_status !== classFilter) return false;
       if (accFilter !== "all" && t.accounting_status !== accFilter) return false;
       if (dirFilter === "in" && t.amount < 0) return false;
       if (dirFilter === "out" && t.amount >= 0) return false;
-      if (fromDate && t.txn_date < fromDate) return false;
-      if (toDate && t.txn_date > toDate) return false;
-      if (!q) return true;
+      if (t.txn_date < period.start || t.txn_date > period.end) return false;
+      if (!compiled.raw) return true;
       const bank = bankById.get(t.bank_account_id);
       const cat = t.category_id ? categoryById.get(t.category_id) : null;
-      const hay = normalizeText(
-        `${t.description} ${t.reference ?? ""} ${t.notes ?? ""} ${bank?.name ?? ""} ${bank?.institution_name ?? ""} ${cat?.name ?? ""}`,
-      );
-      return hay.includes(q);
+      return matchesSearchQuery(compiled, {
+        text: `${formatDate(t.txn_date)} ${t.description} ${t.reference ?? ""} ${t.notes ?? ""} ${getBankSearchText(bank, accountById)} ${cat?.name ?? ""}`,
+        signedCents: [cents(t.amount)],
+      });
     });
   }, [
     txns,
@@ -290,14 +314,16 @@ export function FinancialTransactionsPage() {
     classFilter,
     accFilter,
     dirFilter,
-    fromDate,
-    toDate,
+    period.start,
+    period.end,
     bankById,
+    accountById,
     categoryById,
   ]);
 
   const summary = useMemo(() => {
     let pendingCount = 0;
+    let readyCount = 0;
     let postedCount = 0;
     let net = 0;
     for (const t of filtered) {
@@ -308,12 +334,19 @@ export function FinancialTransactionsPage() {
       ) {
         pendingCount++;
       }
+      if (
+        t.classification_status === "classified" &&
+        t.accounting_status === "pending" &&
+        !t.is_transfer
+      ) {
+        readyCount++;
+      }
       if (t.accounting_status === "posted") postedCount++;
       if (t.classification_status !== "ignored" && !t.is_transfer) {
         net += t.amount;
       }
     }
-    return { pendingCount, postedCount, net };
+    return { pendingCount, readyCount, postedCount, net };
   }, [filtered]);
 
   const quickRuleMatchCount = useMemo(() => {
@@ -354,12 +387,19 @@ export function FinancialTransactionsPage() {
   const safePage = Math.min(page, totalPages - 1);
   const pageItems = filtered.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
 
-  async function refreshAll() {
+  async function invalidateFinancialTxns() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) }),
-      queryClient.invalidateQueries({ queryKey: financeiroKeys.splits(entity.id) }),
-      queryClient.invalidateQueries({ queryKey: financeiroKeys.journalEntries(entity.id) }),
-      queryClient.invalidateQueries({ queryKey: financeiroKeys.journalLines(entity.id) }),
+      queryClient.invalidateQueries({ queryKey: ["financial-transactions-scoped", entity.id] }),
+    ]);
+  }
+
+  async function refreshAll() {
+    await invalidateLedgerDerivedCaches(queryClient, entity.id, [
+      "financial-transactions",
+      "financial-transactions-scoped",
+      "financial-splits",
+      "financial-splits-by-txns",
     ]);
   }
 
@@ -368,7 +408,7 @@ export function FinancialTransactionsPage() {
     setBusy(true);
     try {
       const added = await syncBankTransactionsToFinancial(entity.id, user.uid, bankTxns, txns);
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await invalidateFinancialTxns();
       toast.success(`${added} movimento(s) trazido(s) dos extratos.`);
     } catch (err) {
       toast.error(friendlyError(err, "Erro ao sincronizar extratos."));
@@ -441,7 +481,7 @@ export function FinancialTransactionsPage() {
       }
 
       const count = await applyRuleMatchesInBatch(entity.id, updates);
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await invalidateFinancialTxns();
       toast.success(`${count} movimentação(ões) classificada(s) automaticamente.`);
     } catch (err) {
       toast.error(friendlyError(err, "Erro ao aplicar regras."));
@@ -473,7 +513,7 @@ export function FinancialTransactionsPage() {
         categoryId: nextCategoryId,
         classificationStatus: nextStatus,
       });
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await invalidateFinancialTxns();
     } catch (err) {
       toast.error(friendlyError(err, "Erro ao atualizar categoria."));
     }
@@ -499,6 +539,7 @@ export function FinancialTransactionsPage() {
         ledger_account_id: quickCat.ledger_account_id,
         is_active: true,
       });
+      clearCatalogCache(user.uid, entity.id, "categories");
       await queryClient.invalidateQueries({ queryKey: keys.categories(entity.id) });
 
       if (quickCat.assignToTxn) {
@@ -506,7 +547,7 @@ export function FinancialTransactionsPage() {
           categoryId: createdId,
           classificationStatus: "classified",
         });
-        await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+        await invalidateFinancialTxns();
       }
       if (quickCat.assignToQuickRule && quickRule) {
         setQuickRule({ ...quickRule, category_id: createdId });
@@ -534,6 +575,7 @@ export function FinancialTransactionsPage() {
         });
         created++;
       }
+      clearCatalogCache(user.uid, entity.id, "categories");
       await queryClient.invalidateQueries({ queryKey: keys.categories(entity.id) });
       toast.success(`${created} categoria(s) padrão gerada(s) a partir do Plano de Contas.`);
       setQuickCat(null);
@@ -572,7 +614,7 @@ export function FinancialTransactionsPage() {
 
     setBusy(true);
     try {
-      await saveClassificationRule(entity.id, user.uid, null, {
+      const savedRule = await saveClassificationRule(entity.id, user.uid, null, {
         name: ruleName,
         priority: nextPriority,
         is_active: true,
@@ -587,11 +629,16 @@ export function FinancialTransactionsPage() {
         set_category_id: quickRule.category_id,
         set_reference: null,
       });
+      upsertRuleInCache(queryClient, financeiroKeys.rules(entity.id), savedRule, {
+        uid: user.uid,
+        entityId: entity.id,
+        kind: "rules",
+      });
 
       let appliedCount = 0;
       if (quickRule.applyNow) {
         const probeRule = {
-          id: "new",
+          id: savedRule.id,
           name: ruleName,
           priority: nextPriority,
           is_active: true,
@@ -640,10 +687,9 @@ export function FinancialTransactionsPage() {
         }
       }
 
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: financeiroKeys.rules(entity.id) }),
-        queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) }),
-      ]);
+      if (appliedCount > 0) {
+        await invalidateFinancialTxns();
+      }
       toast.success(
         appliedCount > 0
           ? `Regra criada e aplicada em ${appliedCount} movimentação(ões).`
@@ -667,7 +713,7 @@ export function FinancialTransactionsPage() {
         reference: normalized,
         classificationStatus: nextStatus,
       });
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await invalidateFinancialTxns();
     } catch (err) {
       toast.error(friendlyError(err, "Erro ao atualizar referência."));
     }
@@ -904,7 +950,7 @@ export function FinancialTransactionsPage() {
         currency: bank?.currency ?? entity.functionalCurrency,
         notes: manualForm.notes.trim() || null,
       });
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await invalidateFinancialTxns();
       toast.success("Movimentação criada.");
       setManualForm(null);
     } catch (err) {
@@ -1017,7 +1063,7 @@ export function FinancialTransactionsPage() {
         classificationStatus: "ignored",
         ignoreReason: reason,
       });
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await invalidateFinancialTxns();
       toast.success("Movimentação marcada como ignorada.");
       setIgnoreTarget(null);
       setIgnoreReason("");
@@ -1035,7 +1081,7 @@ export function FinancialTransactionsPage() {
         classificationStatus: status,
         ignoreReason: null,
       });
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await invalidateFinancialTxns();
       toast.success(status === "review" ? "Marcada para revisão." : "Reaberta como pendente.");
     } catch (err) {
       toast.error(friendlyError(err, "Erro ao atualizar status."));
@@ -1058,7 +1104,7 @@ export function FinancialTransactionsPage() {
         description: metaDescription,
         notes: metaNotes.trim() || null,
       });
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await invalidateFinancialTxns();
       toast.success("Movimentação atualizada.");
       setEditMetaTarget(null);
     } catch (err) {
@@ -1284,15 +1330,15 @@ export function FinancialTransactionsPage() {
             <p className="text-xl font-semibold tabular-nums">{summary.pendingCount}</p>
           </CardContent>
         </Card>
-        <Card className={readyToPost.length > 0 ? "border-emerald-500/45" : undefined}>
+        <Card className={summary.readyCount > 0 ? "border-emerald-500/45" : undefined}>
           <CardContent className="pt-4">
             <p className="text-xs text-muted-foreground">Prontas p/ contabilizar</p>
             <p
               className={`text-xl font-semibold tabular-nums ${
-                readyToPost.length > 0 ? "text-emerald-600 dark:text-emerald-400" : ""
+                summary.readyCount > 0 ? "text-emerald-600 dark:text-emerald-400" : ""
               }`}
             >
-              {readyToPost.length}
+              {summary.readyCount}
             </p>
           </CardContent>
         </Card>
@@ -1329,7 +1375,7 @@ export function FinancialTransactionsPage() {
                   setSearch(e.target.value);
                   setPage(0);
                 }}
-                placeholder="Buscar descrição, referência ou categoria..."
+                placeholder="Buscar descrição, referência, categoria ou valor (ex.: 4.000,00)..."
                 className="pl-8"
               />
             </div>
@@ -1347,7 +1393,7 @@ export function FinancialTransactionsPage() {
                 <SelectItem value="all">Todas as contas</SelectItem>
                 {bankAccounts.map((b) => (
                   <SelectItem key={b.id} value={b.id}>
-                    {b.institution_name} · {b.name}
+                    {getBankSelectorLabel(b, accountById)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -1403,25 +1449,25 @@ export function FinancialTransactionsPage() {
                 <SelectItem value="out">Saídas</SelectItem>
               </SelectContent>
             </Select>
-            <Input
-              type="date"
-              value={fromDate}
-              onChange={(e) => {
-                setFromDate(e.target.value);
+            <PeriodFilterBar
+              variant="toolbar"
+              startInput={period.startInput}
+              endInput={period.endInput}
+              dateError={period.dateError}
+              activePreset={period.activePreset}
+              onStartChange={(v) => {
+                period.setStart(v);
                 setPage(0);
               }}
-              className="w-[140px]"
-              aria-label="Data inicial"
-            />
-            <Input
-              type="date"
-              value={toDate}
-              onChange={(e) => {
-                setToDate(e.target.value);
+              onEndChange={(v) => {
+                period.setEnd(v);
                 setPage(0);
               }}
-              className="w-[140px]"
-              aria-label="Data final"
+              onApplyPreset={(preset) => {
+                period.applyPreset(preset);
+                setPage(0);
+              }}
+              onRestoreValid={period.restoreValid}
             />
           </div>
 
@@ -1429,6 +1475,12 @@ export function FinancialTransactionsPage() {
             <p className="py-8 text-center text-sm text-muted-foreground">
               Carregando movimentações...
             </p>
+          ) : isError ? (
+            <QueryErrorState
+              error={error}
+              title="Não foi possível carregar as movimentações financeiras"
+              onRetry={() => void refetch()}
+            />
           ) : pageItems.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
               <ArrowLeftRight className="size-8 text-muted-foreground/60" />
@@ -1495,8 +1547,8 @@ export function FinancialTransactionsPage() {
                               {txn.description}
                             </div>
                             <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                              <span>
-                                {bank ? `${bank.institution_name} · ${bank.name}` : "Conta"}
+                              <span title={getBankSecondaryMeta(bank, accountById) ?? undefined}>
+                                {getBankLedgerDisplayName(bank, accountById)}
                               </span>
                               {txn.is_transfer && (
                                 <Badge variant="secondary" className="px-1 py-0 text-[10px]">
@@ -1524,35 +1576,16 @@ export function FinancialTransactionsPage() {
                                 Rateio ({txnSplits.length})
                               </Button>
                             ) : (
-                              <Select
+                              <CategoryPicker
                                 disabled={isLocked}
+                                size="sm"
+                                categories={activeCategories}
+                                accounts={accounts}
                                 value={txn.category_id ?? "__none__"}
                                 onValueChange={(v) => handleInlineCategoryChange(txn, v)}
-                              >
-                                <SelectTrigger className="h-8 text-xs">
-                                  <SelectValue placeholder="Categoria..." />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="__none__">— Sem categoria —</SelectItem>
-                                  {canEdit && (
-                                    <SelectItem
-                                      value={CREATE_CATEGORY_SENTINEL}
-                                      className="font-medium text-primary"
-                                    >
-                                      + Criar nova categoria...
-                                    </SelectItem>
-                                  )}
-                                  {activeCategories.map((c) => {
-                                    const acc = accountById.get(c.ledger_account_id);
-                                    return (
-                                      <SelectItem key={c.id} value={c.id}>
-                                        {c.name}
-                                        {acc ? ` (${acc.code})` : ""}
-                                      </SelectItem>
-                                    );
-                                  })}
-                                </SelectContent>
-                              </Select>
+                                clearOption={{ value: "__none__", label: "— Sem categoria —" }}
+                                placeholder="Categoria..."
+                              />
                             )}
                           </TableCell>
                           <TableCell className="align-top">
@@ -1881,47 +1914,17 @@ export function FinancialTransactionsPage() {
               </div>
 
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <Label>Associar à categoria *</Label>
-                  <Button
-                    type="button"
-                    variant="link"
-                    size="sm"
-                    className="h-auto p-0 text-xs"
-                    onClick={() =>
-                      setQuickCat({
-                        name: "",
-                        ledger_account_id: "",
-                        assignToTxn: null,
-                        assignToQuickRule: true,
-                      })
-                    }
-                  >
-                    + Nova categoria
-                  </Button>
-                </div>
-                <Select
+                <Label>Associar à categoria *</Label>
+                <CategoryPicker
+                  categories={activeCategories}
+                  accounts={accounts}
                   value={quickRule.category_id || "__none__"}
                   onValueChange={(v) =>
                     setQuickRule({ ...quickRule, category_id: v === "__none__" ? "" : v })
                   }
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Selecione a categoria..." />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__none__">— Selecione —</SelectItem>
-                    {activeCategories.map((c) => {
-                      const acc = accountById.get(c.ledger_account_id);
-                      return (
-                        <SelectItem key={c.id} value={c.id}>
-                          {c.name}
-                          {acc ? ` (${acc.code})` : ""}
-                        </SelectItem>
-                      );
-                    })}
-                  </SelectContent>
-                </Select>
+                  clearOption={{ value: "__none__", label: "— Selecione —" }}
+                  placeholder="Selecione a categoria..."
+                />
               </div>
 
               <div className="space-y-1.5">
@@ -1978,7 +1981,7 @@ export function FinancialTransactionsPage() {
                   <SelectContent>
                     {activeBanks.map((b) => (
                       <SelectItem key={b.id} value={b.id}>
-                        {b.institution_name} · {b.name}
+                        {getBankSelectorLabel(b, accountById)}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -2063,22 +2066,14 @@ export function FinancialTransactionsPage() {
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label>Categoria financeira</Label>
-                  <Select
+                  <CategoryPicker
+                    categories={activeCategories}
+                    accounts={accounts}
                     value={manualForm.category_id}
                     onValueChange={(v) => setManualForm({ ...manualForm, category_id: v })}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__none__">— Sem categoria —</SelectItem>
-                      {activeCategories.map((c) => (
-                        <SelectItem key={c.id} value={c.id}>
-                          {c.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                    clearOption={{ value: "__none__", label: "— Sem categoria —" }}
+                    placeholder="Selecione a categoria..."
+                  />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="man-ref">Referência (opcional)</Label>
@@ -2142,8 +2137,8 @@ export function FinancialTransactionsPage() {
                   >
                     <div className="space-y-1 text-xs">
                       <div className="font-medium">
-                        {outBank?.institution_name} ({outBank?.name}) → {inBank?.institution_name} (
-                        {inBank?.name})
+                        {getBankLedgerDisplayName(outBank, accountById)} →{" "}
+                        {getBankLedgerDisplayName(inBank, accountById)}
                       </div>
                       <div className="text-muted-foreground">
                         Saída {formatDate(pair.outgoing.txn_date)}: {pair.outgoing.description}
@@ -2205,8 +2200,11 @@ export function FinancialTransactionsPage() {
                   >
                     <div className="sm:col-span-5 space-y-1">
                       <Label className="text-xs">Categoria</Label>
-                      <Select
+                      <CategoryPicker
                         disabled={splitTarget.accounting_status === "posted"}
+                        size="sm"
+                        categories={activeCategories}
+                        accounts={accounts}
                         value={row.category_id || "__none__"}
                         onValueChange={(v) =>
                           setSplitRows((prev) =>
@@ -2215,19 +2213,9 @@ export function FinancialTransactionsPage() {
                             ),
                           )
                         }
-                      >
-                        <SelectTrigger className="h-8 text-xs">
-                          <SelectValue placeholder="Categoria..." />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="__none__">— Selecione —</SelectItem>
-                          {activeCategories.map((c) => (
-                            <SelectItem key={c.id} value={c.id}>
-                              {c.name}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
+                        clearOption={{ value: "__none__", label: "— Selecione —" }}
+                        placeholder="Categoria..."
+                      />
                     </div>
                     <div className="sm:col-span-4 space-y-1">
                       <Label className="text-xs">Referência</Label>
@@ -2373,7 +2361,7 @@ export function FinancialTransactionsPage() {
                 id="ignore-reason"
                 value={ignoreReason}
                 onChange={(e) => setIgnoreReason(e.target.value)}
-                placeholder="Ex.: Lançamento duplicado no extrato, estorno bancário"
+                placeholder="Ex.: Lançamento duplicado no extrato, devolução bancária"
                 required
               />
             </div>

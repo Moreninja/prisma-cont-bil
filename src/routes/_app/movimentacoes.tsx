@@ -1,6 +1,7 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { FinancialTransactionsPage } from "@/components/financial-transactions-page";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
 export const Route = createFileRoute("/_app/movimentacoes")({
-  component: FinancialTransactionsPage,
+  beforeLoad: () => {
+    throw redirect({ to: "/conciliacao" });
+  },
 });

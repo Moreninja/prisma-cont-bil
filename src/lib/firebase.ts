@@ -13,6 +13,7 @@ import {
   type Firestore,
 } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
+import { isBrowserOnline } from "@/lib/connectivity";
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
@@ -100,6 +101,7 @@ export async function signOutFirebase() {
 
 async function testConnection() {
   if (typeof window === "undefined") return;
+  if (!isBrowserOnline()) return;
   try {
     await getDocFromServer(doc(db, "test", "connection"));
   } catch (error) {

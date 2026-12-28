@@ -7,6 +7,8 @@ import {
   setActiveUserEntity,
   type EntityRecord,
 } from "@/integrations/firebase/db";
+import { assertOnlineForWrite, isBrowserOnline } from "@/lib/connectivity";
+import { isEntityMirrorReady, writeEntitiesMeta } from "@/lib/local-mirror";
 
 export type EntityRole = "owner" | "admin" | "editor" | "viewer";
 export type EntitySummary = EntityRecord;
@@ -36,10 +38,29 @@ export function EntityProvider({ user, children }: { user: User; children: React
     const entity = data.entities.find((e) => e.id === data.activeId) ?? data.entities[0];
     if (!entity) return null;
     const setActiveEntity = async (id: string) => {
+      if (!isBrowserOnline()) {
+        const ready = await isEntityMirrorReady(user.uid, id);
+        if (!ready) {
+          throw new Error(
+            "Sem internet: esta entidade ainda não possui cópia local salva neste navegador.",
+          );
+        }
+        await writeEntitiesMeta(user.uid, data.entities, id);
+        queryClient.setQueryData(["entities", user.uid], {
+          entities: data.entities,
+          activeId: id,
+        });
+        await queryClient.invalidateQueries({
+          predicate: (q) => q.queryKey[0] !== "entities",
+        });
+        return;
+      }
       await setActiveUserEntity(user.uid, id);
+      await writeEntitiesMeta(user.uid, data.entities, id);
       await queryClient.invalidateQueries();
     };
     const createEntity = async (name: string) => {
+      assertOnlineForWrite("criar nova entidade");
       await createUserEntity(user.uid, name);
       await queryClient.invalidateQueries();
     };
@@ -76,6 +97,10 @@ export function EntityProvider({ user, children }: { user: User; children: React
     );
   }
   return <EntityContext.Provider value={value}>{children}</EntityContext.Provider>;
+}
+
+export function useOptionalEntity(): EntityContextValue | null {
+  return useContext(EntityContext);
 }
 
 export function useEntity(): EntityContextValue {

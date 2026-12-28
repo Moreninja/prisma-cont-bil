@@ -92,6 +92,42 @@ service cloud.firestore {
       return entry != null && entry.data.ownerId == request.auth.uid && entry.data.status == 'draft' && periodOpen(entityId,entry.data.entryDate);
     }
 
+    function isJournalEntryDeletable(entityId, entryId) {
+      let entry = get(/databases/$(database)/documents/entities/$(entityId)/journal_entries/$(entryId));
+      return entry != null
+        && entry.data.ownerId == request.auth.uid
+        && entry.data.status in ['draft', 'posted', 'reversed']
+        && periodOpen(entityId, entry.data.entryDate);
+    }
+
+    function isJournalEntryPostedOpenNonTransfer(entityId, entryId) {
+      let entry = get(/databases/$(database)/documents/entities/$(entityId)/journal_entries/$(entryId));
+      return entry != null
+        && entry.data.ownerId == request.auth.uid
+        && entry.data.status == 'posted'
+        && entry.data.origin != 'transfer'
+        && periodOpen(entityId, entry.data.entryDate);
+    }
+
+    function isJournalEntryPostedOpenEditable(entityId, entryId) {
+      let path = /databases/$(database)/documents/entities/$(entityId)/journal_entries/$(entryId);
+      let entry = get(path);
+      let afterEntry = getAfter(path);
+      return entry != null
+        && entry.data.ownerId == request.auth.uid
+        && entry.data.status == 'posted'
+        && entry.data.origin != 'transfer'
+        && entry.data.origin != 'reversal'
+        && periodOpen(entityId, entry.data.entryDate)
+        && afterEntry != null
+        && afterEntry.data.ownerId == request.auth.uid
+        && afterEntry.data.status == 'posted'
+        && afterEntry.data.origin == entry.data.origin
+        && afterEntry.data.totalDebit > 0
+        && afterEntry.data.totalDebit == afterEntry.data.totalCredit
+        && periodOpen(entityId, afterEntry.data.entryDate);
+    }
+
     // ---- Entity Validation Blueprints ----
     function isValidUserSettings(data, userId) {
       return data.keys().hasAll(['userId', 'theme', 'createdAt', 'updatedAt'])
@@ -843,7 +879,12 @@ service cloud.firestore {
           && (controlId != 'period' || (incoming().kind == 'period' && (incoming().date == '' || incoming().date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))))
           && (!(incoming().kind in ['title','match','budget','purchase','payment']) ||
             (periodOpen(entityId,incoming().date) && (resource == null || periodOpen(entityId,existing().date))));
-        allow delete: if false;
+        allow delete: if isVerified() && isValidId(entityId) && isValidId(controlId)
+          && ownsEntity(entityId)
+          && existing().ownerId == request.auth.uid
+          && existing().kind == 'title'
+          && (!('paid' in existing().data) || existing().data.paid == '' || existing().data.paid == '0')
+          && periodOpen(entityId, existing().date);
       }
 
       match /chart_of_accounts/{accountId} {
@@ -869,6 +910,7 @@ service cloud.firestore {
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['code', 'shortCode', 'description', 'level', 'currency', 'isActive', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['nature', 'updatedAt'])
           )
           && ownsEntity(entityId);
         allow delete: if isVerified()
@@ -1125,7 +1167,7 @@ service cloud.firestore {
       }
 
       match /financial_transactions/{txnId} {
-        allow get: if isSignedIn() && isValidId(entityId) && isValidId(txnId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(txnId) && (resource == null || existing().ownerId == request.auth.uid) && ownsEntity(entityId);
         allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow create: if isVerified()
           && isValidId(entityId)
@@ -1177,18 +1219,50 @@ service cloud.firestore {
               'journalEntryId',
               'updatedAt'
             ]))
+            // Action: Reverse & ignore a direct (non-bank-statement) posted settlement movement
+            || (existing().accountingStatus == 'posted'
+              && existing().reconciliationStatus != 'reconciled'
+              && (!('bankTransactionId' in existing()) || existing().bankTransactionId == null)
+              && incoming().classificationStatus == 'ignored'
+              && incoming().accountingStatus == 'pending'
+              && incoming().journalEntryId == null
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'classificationStatus',
+                'accountingStatus',
+                'journalEntryId',
+                'ignoreReason',
+                'updatedAt'
+              ]))
             // Action: Update reconciliation or notes
             || incoming().diff(existing()).affectedKeys().hasOnly(['reconciliationStatus', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])
+            // Action: Sync category when counterpart account is edited on a posted non-transfer entry
+            || (existing().accountingStatus == 'posted'
+              && existing().isTransfer != true
+              && existing().hasSplits != true
+              && periodOpen(entityId, existing().txnDate)
+              && periodOpen(entityId, existing().competenceDate)
+              && incoming().categoryId is string
+              && categoryExists(entityId, incoming().categoryId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'updatedAt']))
           )
           && ownsEntity(entityId);
         allow delete: if isVerified()
           && isValidId(entityId)
           && isValidId(txnId)
           && existing().ownerId == request.auth.uid
-          && existing().accountingStatus == 'pending'
           && existing().reconciliationStatus != 'reconciled'
-          && !exists(/databases/$(database)/documents/entities/$(entityId)/controls/$("paid_" + txnId))
+          && (
+            (existing().accountingStatus == 'pending'
+              && (!exists(/databases/$(database)/documents/entities/$(entityId)/controls/$("paid_" + txnId))
+                || ('cancelled' in get(/databases/$(database)/documents/entities/$(entityId)/controls/$("paid_" + txnId)).data.data
+                  && get(/databases/$(database)/documents/entities/$(entityId)/controls/$("paid_" + txnId)).data.data.cancelled == '1')))
+            || (existing().accountingStatus == 'posted'
+              && (!('bankTransactionId' in existing()) || existing().bankTransactionId == null)
+              && exists(/databases/$(database)/documents/entities/$(entityId)/controls/$("paid_" + txnId))
+              && 'cancelled' in getAfter(/databases/$(database)/documents/entities/$(entityId)/controls/$("paid_" + txnId)).data.data
+              && getAfter(/databases/$(database)/documents/entities/$(entityId)/controls/$("paid_" + txnId)).data.data.cancelled == '1')
+          )
           && periodOpen(entityId,existing().txnDate) && periodOpen(entityId,existing().competenceDate)
           && ownsEntity(entityId);
       }
@@ -1227,7 +1301,7 @@ service cloud.firestore {
 
       match /journal_entries/{entryId} {
         allow list: if isVerified() && hasReportAccess(entityId);
-        allow get: if isSignedIn() && isValidId(entityId) && isValidId(entryId) && existing().ownerId == request.auth.uid && ownsEntity(entityId);
+        allow get: if isSignedIn() && isValidId(entityId) && isValidId(entryId) && (resource == null || existing().ownerId == request.auth.uid) && ownsEntity(entityId);
         allow list: if isSignedIn() && existing().ownerId == request.auth.uid && ownsEntity(entityId);
         allow create: if isVerified()
           && isValidId(entityId)
@@ -1266,13 +1340,29 @@ service cloud.firestore {
               'reversedBy',
               'updatedAt'
             ]))
+            // Action: Edit a posted entry in open periods (non-transfer, non-reversal, keeping posted & balanced)
+            || (existing().status == 'posted'
+              && incoming().status == 'posted'
+              && existing().origin != 'transfer'
+              && existing().origin != 'reversal'
+              && periodOpen(entityId, existing().entryDate)
+              && periodOpen(entityId, incoming().entryDate)
+              && incoming().totalDebit > 0
+              && incoming().totalDebit == incoming().totalCredit
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'entryDate',
+                'description',
+                'totalDebit',
+                'totalCredit',
+                'updatedAt'
+              ]))
           )
           && ownsEntity(entityId);
         allow delete: if isVerified()
           && isValidId(entityId)
           && isValidId(entryId)
           && existing().ownerId == request.auth.uid
-          && existing().status == 'draft'
+          && existing().status in ['draft', 'posted', 'reversed']
           && periodOpen(entityId,existing().entryDate)
           && ownsEntity(entityId);
       }
@@ -1288,7 +1378,7 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && ownsEntity(entityId)
-          && (isJournalEntryDraft(entityId, incoming().entryId) || newJournal(entityId, incoming().entryId))
+          && (isJournalEntryDraft(entityId, incoming().entryId) || newJournal(entityId, incoming().entryId) || isJournalEntryPostedOpenEditable(entityId, incoming().entryId))
           && isAnalyticActiveAccount(entityId, incoming().accountId);
         allow update: if isVerified()
           && isValidId(entityId)
@@ -1300,16 +1390,28 @@ service cloud.firestore {
           && incoming().entryId == existing().entryId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['lineNo', 'accountId', 'debit', 'credit', 'memo', 'contactId', 'currency', 'updatedAt'])
+          && (
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['lineNo', 'accountId', 'debit', 'credit', 'memo', 'contactId', 'currency', 'updatedAt'])
+              && isJournalEntryDraft(entityId, existing().entryId)
+            )
+            || (
+              incoming().diff(existing()).affectedKeys().hasOnly(['accountId', 'updatedAt'])
+              && isJournalEntryPostedOpenNonTransfer(entityId, existing().entryId)
+            )
+            || (
+              incoming().diff(existing()).affectedKeys().hasOnly(['lineNo', 'accountId', 'debit', 'debitCents', 'credit', 'creditCents', 'memo', 'contactId', 'currency', 'updatedAt'])
+              && isJournalEntryPostedOpenEditable(entityId, existing().entryId)
+            )
+          )
           && ownsEntity(entityId)
-          && isJournalEntryDraft(entityId, existing().entryId)
           && isAnalyticActiveAccount(entityId, incoming().accountId);
         allow delete: if isVerified()
           && isValidId(entityId)
           && isValidId(lineId)
           && existing().ownerId == request.auth.uid
           && ownsEntity(entityId)
-          && isJournalEntryDraft(entityId, existing().entryId);
+          && isJournalEntryDeletable(entityId, existing().entryId);
       }
     }
   }

@@ -36,6 +36,8 @@ export interface StatementBalanceValidation {
   source: "file_summary" | "running_balance" | "none";
 }
 
+export type StatementAmountMode = "signed" | "split" | "type_col";
+
 export interface ColumnMapping {
   headerRowIndex: number; // -1 if no header row (data starts at row 0)
   dateCol: number;
@@ -46,6 +48,18 @@ export interface ColumnMapping {
   debitCol: number; // -1 if unused
   creditCol: number; // -1 if unused
   balanceCol: number; // -1 if unused
+  amountMode?: StatementAmountMode;
+  typeCol?: number; // -1 if unused (D/C, Débito/Crédito, Entrada/Saída)
+  invertSign?: boolean; // negates parsed single-column signed amount
+}
+
+export interface ParsedStatementErrorRow {
+  rowNumber: number; // 1-based row index in source file
+  rawText: string;
+  rawDate: string;
+  rawDescription: string;
+  rawAmount: string;
+  reason: string;
 }
 
 export interface ParsedStatementResult {
@@ -60,10 +74,14 @@ export interface ParsedStatementResult {
   openingBalance: number | null;
   closingBalance: number | null;
   rows: ParsedStatementRow[];
+  errorRows: ParsedStatementErrorRow[];
   balanceValidation: StatementBalanceValidation;
   notes: string[];
   warnings: string[];
   mapping: ColumnMapping | null;
+  needsManualMapping: boolean;
+  usedSavedMapping: boolean;
+  effectiveGrid: string[][] | null;
 }
 
 export interface ExistingTransactionKey {
@@ -180,13 +198,14 @@ export function parseStatementDate(raw: string): string | null {
     if (isValidYmd(y, m, d)) return formatYmd(y, m, d);
   }
 
-  // Portuguese text date: "5 de janeiro de 2026" or "05 de jan de 2026"
+  // Portuguese text date: "5 de janeiro de 2026" or "05 de jan de 2026" or "05 jan 2026" or "05/jan/2026"
   const norm = normalizeText(s);
-  const pt = /(\d{1,2})\s+de\s+([a-z]+)\s+de\s+(\d{4})/.exec(norm);
+  const pt = /(\d{1,2})(?:\s+de\s+|[\s/.-]+)([a-z]{3,10})(?:\s+de\s+|[\s/.-]+)(\d{2,4})/.exec(norm);
   if (pt) {
     const d = Number(pt[1]);
     const mStr = PT_MONTHS[pt[2] ?? ""];
-    const y = Number(pt[3]);
+    const yRaw = Number(pt[3]);
+    const y = yRaw < 100 ? 2000 + yRaw : yRaw;
     if (mStr && isValidYmd(y, Number(mStr), d)) return formatYmd(y, Number(mStr), d);
   }
 
@@ -815,6 +834,213 @@ export function parseInterPdfLines(lines: readonly string[]): {
 
 // ---- Generic / Manual Column Mapping ----
 
+export interface ResolvedColumnMapping {
+  headerRowIndex: number;
+  dateCol: number;
+  descriptionCol: number;
+  historyCol: number;
+  externalIdCol: number;
+  amountCol: number;
+  debitCol: number;
+  creditCol: number;
+  balanceCol: number;
+  amountMode: StatementAmountMode;
+  typeCol: number;
+  invertSign: boolean;
+}
+
+export function resolveColumnMapping(mapping: ColumnMapping): ResolvedColumnMapping {
+  const typeCol = typeof mapping.typeCol === "number" ? mapping.typeCol : -1;
+  const amountMode: StatementAmountMode =
+    mapping.amountMode ??
+    (mapping.amountCol === -1 ? "split" : typeCol >= 0 ? "type_col" : "signed");
+  return {
+    headerRowIndex: mapping.headerRowIndex,
+    dateCol: mapping.dateCol,
+    descriptionCol: mapping.descriptionCol,
+    historyCol: mapping.historyCol,
+    externalIdCol: mapping.externalIdCol,
+    amountCol: mapping.amountCol,
+    debitCol: mapping.debitCol,
+    creditCol: mapping.creditCol,
+    balanceCol: mapping.balanceCol,
+    amountMode,
+    typeCol,
+    invertSign: Boolean(mapping.invertSign),
+  };
+}
+
+/** Parses a D/C or Entrada/Saída direction indicator cell. */
+export function parseDirectionIndicator(raw: string): "in" | "out" | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === "+" || trimmed === "(+)") return "in";
+  if (trimmed === "-" || trimmed === "(-)") return "out";
+
+  const norm = normalizeText(trimmed);
+  if (!norm) return null;
+
+  const exactIn = new Set([
+    "c",
+    "cr",
+    "cred",
+    "credito",
+    "credit",
+    "e",
+    "ent",
+    "entrada",
+    "entradas",
+    "in",
+    "inflow",
+    "positivo",
+    "receita",
+    "recebimento",
+    "recebido",
+    "deposito",
+  ]);
+  const exactOut = new Set([
+    "d",
+    "dr",
+    "deb",
+    "debito",
+    "debit",
+    "s",
+    "sai",
+    "saida",
+    "saidas",
+    "out",
+    "outflow",
+    "negativo",
+    "despesa",
+    "pagamento",
+    "pago",
+    "retirada",
+    "saque",
+    "enviado",
+    "compra",
+  ]);
+
+  if (exactIn.has(norm)) return "in";
+  if (exactOut.has(norm)) return "out";
+
+  const tokens = norm.split(/\s+/);
+  const first = tokens[0] ?? "";
+  if (exactIn.has(first)) return "in";
+  if (exactOut.has(first)) return "out";
+
+  if (
+    norm.includes("credito") ||
+    norm.includes("entrada") ||
+    norm.includes("recebid") ||
+    norm.includes("deposito")
+  ) {
+    return "in";
+  }
+  if (
+    norm.includes("debito") ||
+    norm.includes("saida") ||
+    norm.includes("enviad") ||
+    norm.includes("pagamento") ||
+    norm.includes("saque")
+  ) {
+    return "out";
+  }
+  return null;
+}
+
+export function serializeColumnMapping(
+  mapping: ColumnMapping,
+  sheetName?: string | null,
+): Record<string, string> {
+  const r = resolveColumnMapping(mapping);
+  const data: Record<string, string> = {
+    v: "2",
+    headerRowIndex: String(r.headerRowIndex),
+    dateCol: String(r.dateCol),
+    descriptionCol: String(r.descriptionCol),
+    historyCol: String(r.historyCol),
+    externalIdCol: String(r.externalIdCol),
+    amountCol: String(r.amountCol),
+    debitCol: String(r.debitCol),
+    creditCol: String(r.creditCol),
+    balanceCol: String(r.balanceCol),
+    amountMode: r.amountMode,
+    typeCol: String(r.typeCol),
+    invertSign: r.invertSign ? "1" : "0",
+  };
+  if (sheetName) {
+    data["sheetName"] = sheetName.slice(0, 120);
+  }
+  return data;
+}
+
+export function deserializeColumnMapping(
+  data: Record<string, string> | undefined,
+): { mapping: ColumnMapping; sheetName: string | null } | null {
+  if (!data || data["cleared"] === "1") return null;
+  const toInt = (key: string, fallback: number): number => {
+    const raw = data[key];
+    if (raw === undefined || raw === "") return fallback;
+    const n = Number(raw);
+    return Number.isInteger(n) ? n : fallback;
+  };
+  if (data["dateCol"] === undefined || data["descriptionCol"] === undefined) return null;
+
+  const amountModeRaw = data["amountMode"];
+  const amountMode: StatementAmountMode =
+    amountModeRaw === "split" || amountModeRaw === "type_col" || amountModeRaw === "signed"
+      ? amountModeRaw
+      : toInt("amountCol", -1) === -1
+        ? "split"
+        : toInt("typeCol", -1) >= 0
+          ? "type_col"
+          : "signed";
+
+  const mapping: ColumnMapping = {
+    headerRowIndex: toInt("headerRowIndex", 0),
+    dateCol: toInt("dateCol", 0),
+    descriptionCol: toInt("descriptionCol", 1),
+    historyCol: toInt("historyCol", -1),
+    externalIdCol: toInt("externalIdCol", -1),
+    amountCol: toInt("amountCol", -1),
+    debitCol: toInt("debitCol", -1),
+    creditCol: toInt("creditCol", -1),
+    balanceCol: toInt("balanceCol", -1),
+    amountMode,
+    typeCol: toInt("typeCol", -1),
+    invertSign: data["invertSign"] === "1",
+  };
+
+  return {
+    mapping,
+    sheetName: data["sheetName"] ? data["sheetName"] : null,
+  };
+}
+
+export function isMappingCompatibleWithGrid(
+  mapping: ColumnMapping,
+  grid: readonly string[][],
+): boolean {
+  if (grid.length === 0) return false;
+  const r = resolveColumnMapping(mapping);
+  const maxCols = Math.max(0, ...grid.slice(0, 40).map((row) => row.length));
+  if (maxCols === 0) return false;
+  if (r.headerRowIndex >= grid.length) return false;
+  if (r.dateCol < 0 || r.dateCol >= maxCols) return false;
+  if (r.descriptionCol < 0 || r.descriptionCol >= maxCols) return false;
+  if (r.amountMode === "signed") {
+    if (r.amountCol < 0 || r.amountCol >= maxCols) return false;
+  } else if (r.amountMode === "split") {
+    const hasDebit = r.debitCol >= 0 && r.debitCol < maxCols;
+    const hasCredit = r.creditCol >= 0 && r.creditCol < maxCols;
+    if (!hasDebit && !hasCredit) return false;
+  } else {
+    if (r.amountCol < 0 || r.amountCol >= maxCols) return false;
+    if (r.typeCol < 0 || r.typeCol >= maxCols) return false;
+  }
+  return true;
+}
+
 export function guessStatementMapping(grid: readonly string[][]): ColumnMapping {
   let headerRowIndex = -1;
   let bestScore = -1;
@@ -829,7 +1055,8 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
           c.includes("descri") ||
           c.includes("histor") ||
           c.includes("lancamento") ||
-          c.includes("memo"),
+          c.includes("memo") ||
+          c.includes("estabelecimento"),
       )
     )
       score += 3;
@@ -839,7 +1066,9 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
           c.includes("valor") ||
           c.includes("amount") ||
           c.includes("debito") ||
-          c.includes("credito"),
+          c.includes("credito") ||
+          c.includes("entrada") ||
+          c.includes("saida"),
       )
     )
       score += 3;
@@ -852,47 +1081,95 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
 
   if (headerRowIndex >= 0) {
     const header = (grid[headerRowIndex] ?? []).map((c) => normalizeText(c));
-    const find = (preds: string[]) =>
-      header.findIndex((h) => preds.some((p) => h === p || h.includes(p)));
+    const find = (preds: string[], exclude: number[] = []) =>
+      header.findIndex(
+        (h, idx) => !exclude.includes(idx) && preds.some((p) => h === p || h.includes(p)),
+      );
 
-    const dateCol = find(["data lancamento", "release date", "data", "date"]);
-    const descriptionCol = find([
-      "descricao",
-      "transaction type",
-      "detalhe",
-      "estabelecimento",
-      "memo",
-      "lancamento",
-    ]);
-    const historyCol = find(["historico", "tipo", "categoria"]);
-    const externalIdCol = find([
-      "id da operacao",
-      "reference id",
-      "documento",
-      "doc",
-      "fitid",
-      "identificador",
-    ]);
-    const amountCol = find(["valor", "amount", "quantia"]);
-    const debitCol = amountCol === -1 ? find(["debito", "saida", "saidas"]) : -1;
-    const creditCol = amountCol === -1 ? find(["credito", "entrada", "entradas"]) : -1;
-    const balanceCol = find(["saldo", "balance"]);
+    const dateCol = find(["data lancamento", "release date", "data mov", "data", "date"]);
+    const descriptionCol = find(
+      [
+        "descricao",
+        "transaction type",
+        "detalhe",
+        "estabelecimento",
+        "memo",
+        "lancamento",
+        "historico",
+      ],
+      dateCol >= 0 ? [dateCol] : [],
+    );
+    const historyCol = find(
+      ["historico", "complemento", "categoria", "detalhe"],
+      [dateCol, descriptionCol].filter((x) => x >= 0),
+    );
+    const externalIdCol = find(
+      ["id da operacao", "reference id", "documento", "doc", "fitid", "identificador", "numero"],
+      [dateCol, descriptionCol, historyCol].filter((x) => x >= 0),
+    );
+    const amountCol = find(["valor", "amount", "quantia", "montante"]);
+    const debitCol =
+      amountCol === -1 ? find(["debito", "saida", "saidas", "debit", "retirada"]) : -1;
+    const creditCol =
+      amountCol === -1 ? find(["credito", "entrada", "entradas", "credit", "deposito"]) : -1;
+    const balanceCol = find(
+      ["saldo", "balance"],
+      [amountCol, debitCol, creditCol].filter((x) => x >= 0),
+    );
+
+    // Detect D/C / Natureza column only if sample data values actually look like direction indicators
+    let typeCol = -1;
+    if (amountCol >= 0) {
+      const candidateTypeCol = find(
+        [
+          "d/c",
+          "dc",
+          "c/d",
+          "cd",
+          "natureza",
+          "sinal",
+          "tipo",
+          "deb/cred",
+          "movimento",
+          "operacao",
+        ],
+        [dateCol, descriptionCol, amountCol, balanceCol, externalIdCol].filter((x) => x >= 0),
+      );
+      if (candidateTypeCol >= 0) {
+        const sampleRows = grid.slice(headerRowIndex + 1, headerRowIndex + 21);
+        const nonEmpty = sampleRows.map((r) => (r[candidateTypeCol] ?? "").trim()).filter(Boolean);
+        const dirHits = nonEmpty.filter((v) => parseDirectionIndicator(v) !== null).length;
+        if (nonEmpty.length > 0 && dirHits / nonEmpty.length >= 0.6) {
+          typeCol = candidateTypeCol;
+        }
+      }
+    }
+
+    const resolvedAmountCol =
+      amountCol >= 0
+        ? amountCol
+        : debitCol === -1 && creditCol === -1
+          ? Math.min(2, Math.max(0, header.length - 1))
+          : -1;
+    const amountMode: StatementAmountMode =
+      resolvedAmountCol === -1 ? "split" : typeCol >= 0 ? "type_col" : "signed";
 
     return {
       headerRowIndex,
       dateCol: dateCol >= 0 ? dateCol : 0,
       descriptionCol: descriptionCol >= 0 ? descriptionCol : historyCol >= 0 ? historyCol : 1,
-      historyCol: historyCol >= 0 && historyCol !== descriptionCol ? historyCol : -1,
+      historyCol:
+        historyCol >= 0 && historyCol !== descriptionCol && historyCol !== typeCol
+          ? historyCol
+          : -1,
       externalIdCol,
-      amountCol:
-        amountCol >= 0
-          ? amountCol
-          : debitCol === -1 && creditCol === -1
-            ? Math.min(2, header.length - 1)
-            : -1,
+      amountCol: resolvedAmountCol,
       debitCol,
       creditCol,
       balanceCol,
+      amountMode,
+      typeCol,
+      invertSign: false,
     };
   }
 
@@ -903,16 +1180,23 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
   let amountCol = Math.max(1, colCount - 1);
   let balanceCol = -1;
   let descriptionCol = 1;
+  let typeCol = -1;
 
   const dateHits = new Array<number>(colCount).fill(0);
   const moneyHits = new Array<number>(colCount).fill(0);
+  const dirHits = new Array<number>(colCount).fill(0);
+  const nonEmptyHits = new Array<number>(colCount).fill(0);
 
   for (const r of sample) {
     for (let c = 0; c < colCount; c++) {
-      const cell = r[c] ?? "";
+      const cell = (r[c] ?? "").trim();
+      if (!cell) continue;
+      nonEmptyHits[c] = (nonEmptyHits[c] ?? 0) + 1;
       if (parseStatementDate(cell)) dateHits[c] = (dateHits[c] ?? 0) + 1;
       if (parseStatementAmount(cell) !== null && /[,.]/.test(cell))
         moneyHits[c] = (moneyHits[c] ?? 0) + 1;
+      if (cell.length <= 12 && parseDirectionIndicator(cell) !== null)
+        dirHits[c] = (dirHits[c] ?? 0) + 1;
     }
   }
 
@@ -932,7 +1216,17 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
   }
 
   for (let c = 0; c < colCount; c++) {
-    if (c !== dateCol && c !== amountCol && c !== balanceCol) {
+    if (c === dateCol || c === amountCol || c === balanceCol) continue;
+    const total = nonEmptyHits[c] ?? 0;
+    const hits = dirHits[c] ?? 0;
+    if (total >= 2 && hits / total >= 0.7) {
+      typeCol = c;
+      break;
+    }
+  }
+
+  for (let c = 0; c < colCount; c++) {
+    if (c !== dateCol && c !== amountCol && c !== balanceCol && c !== typeCol) {
       descriptionCol = c;
       break;
     }
@@ -948,51 +1242,294 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
     debitCol: -1,
     creditCol: -1,
     balanceCol,
+    amountMode: typeCol >= 0 ? "type_col" : "signed",
+    typeCol,
+    invertSign: false,
   };
 }
 
-export function extractRowsWithMapping(
+function isSummaryOrMetaLine(joinedNorm: string, descNorm: string): boolean {
+  if (!joinedNorm) return true;
+  if (
+    descNorm === "saldo anterior" ||
+    descNorm === "saldo inicial" ||
+    descNorm === "saldo final" ||
+    descNorm === "saldo atual" ||
+    descNorm === "saldo disponivel" ||
+    descNorm === "saldo do dia" ||
+    descNorm === "saldo bloqueado" ||
+    descNorm === "saldo em conta"
+  ) {
+    return true;
+  }
+  const prefixes = [
+    "saldo anterior",
+    "saldo inicial",
+    "saldo final",
+    "saldo atual",
+    "saldo disponivel",
+    "saldo do dia",
+    "saldo bloqueado",
+    "total geral",
+    "total de ",
+    "subtotal",
+    "pagina ",
+    "emitido em",
+    "gerado em",
+    "extrato ",
+    "periodo ",
+    "periodo:",
+    "agencia",
+    "conta corrente",
+    "cpf",
+    "cnpj",
+    "ouvidoria",
+    "sac ",
+  ];
+  return prefixes.some((p) => joinedNorm.startsWith(p) || descNorm.startsWith(p));
+}
+
+function extractSummaryBalanceFromRow(
+  row: readonly string[],
+  balanceCol: number,
+  amountCol: number,
+): number | null {
+  if (balanceCol >= 0) {
+    const v = parseStatementAmount(row[balanceCol] ?? "");
+    if (v !== null) return v;
+  }
+  if (amountCol >= 0) {
+    const v = parseStatementAmount(row[amountCol] ?? "");
+    if (v !== null) return v;
+  }
+  for (let i = row.length - 1; i >= 0; i--) {
+    const cell = (row[i] ?? "").trim();
+    if (!cell || parseStatementDate(cell)) continue;
+    const v = parseStatementAmount(cell);
+    if (v !== null) return v;
+  }
+  return null;
+}
+
+export function extractRowsWithMappingDetailed(
   grid: readonly string[][],
   mapping: ColumnMapping,
   sourceLabel = "Planilha",
-): RawParsedTxn[] {
+): {
+  rows: RawParsedTxn[];
+  errorRows: ParsedStatementErrorRow[];
+  fileOpeningBalance: number | null;
+  fileClosingBalance: number | null;
+} {
+  const m = resolveColumnMapping(mapping);
   const rows: RawParsedTxn[] = [];
-  const start = mapping.headerRowIndex >= 0 ? mapping.headerRowIndex + 1 : 0;
+  const errorRows: ParsedStatementErrorRow[] = [];
+  let fileOpeningBalance: number | null = null;
+  let fileClosingBalance: number | null = null;
+
+  const start = m.headerRowIndex >= 0 ? m.headerRowIndex + 1 : 0;
+  const headerNormSig =
+    m.headerRowIndex >= 0
+      ? (grid[m.headerRowIndex] ?? [])
+          .map((c) => normalizeText(c))
+          .filter(Boolean)
+          .join("|")
+      : "";
+
+  // Scan rows above header for opening / closing balance metadata
+  for (let i = 0; i < Math.min(start, grid.length); i++) {
+    const r = grid[i] ?? [];
+    const normCells = r.map((c) => normalizeText(c));
+    const joined = normCells.join(" ");
+    if (
+      (joined.includes("saldo inicial") || joined.includes("initial balance")) &&
+      (joined.includes("saldo final") || joined.includes("final balance"))
+    ) {
+      const nextRow = grid[i + 1] ?? [];
+      normCells.forEach((cell, idx) => {
+        const val = parseStatementAmount(nextRow[idx] ?? "");
+        if (val === null) return;
+        if (cell.includes("saldo inicial") || cell.includes("initial balance"))
+          fileOpeningBalance = val;
+        if (cell.includes("saldo final") || cell.includes("final balance"))
+          fileClosingBalance = val;
+      });
+    } else if (joined.includes("saldo anterior") || joined.includes("saldo inicial")) {
+      const val = extractSummaryBalanceFromRow(r, m.balanceCol, m.amountCol);
+      if (val !== null) fileOpeningBalance = val;
+    } else if (
+      joined.includes("saldo final") ||
+      joined.includes("saldo atual") ||
+      joined.includes("saldo disponivel")
+    ) {
+      const val = extractSummaryBalanceFromRow(r, m.balanceCol, m.amountCol);
+      if (val !== null) fileClosingBalance = val;
+    }
+  }
 
   for (let i = start; i < grid.length; i++) {
     const r = grid[i] ?? [];
-    const dateRaw = r[mapping.dateCol] ?? "";
-    const txnDate = parseStatementDate(dateRaw);
-    if (!txnDate) continue;
+    const nonEmptyCells = r.map((c) => c.trim()).filter(Boolean);
+    if (nonEmptyCells.length === 0) continue;
 
-    let amount: number | null = null;
-    if (mapping.amountCol >= 0) {
-      amount = parseStatementAmount(r[mapping.amountCol] ?? "");
-    } else {
-      const credit =
-        mapping.creditCol >= 0 ? parseStatementAmount(r[mapping.creditCol] ?? "") : null;
-      const debit = mapping.debitCol >= 0 ? parseStatementAmount(r[mapping.debitCol] ?? "") : null;
-      if (credit !== null && credit !== 0) amount = Math.abs(credit);
-      else if (debit !== null && debit !== 0) amount = -Math.abs(debit);
+    // Skip repeated headers (common on multi-page PDF exports)
+    if (headerNormSig) {
+      const rowNormSig = r
+        .map((c) => normalizeText(c))
+        .filter(Boolean)
+        .join("|");
+      if (rowNormSig === headerNormSig) continue;
     }
 
-    if (amount === null) continue;
+    const dateRaw = (r[m.dateCol] ?? "").trim();
+    const desc = (r[m.descriptionCol] ?? "").replace(/\s+/g, " ").trim();
+    const hist = m.historyCol >= 0 ? (r[m.historyCol] ?? "").replace(/\s+/g, " ").trim() : "";
+    const joinedNorm = normalizeText(nonEmptyCells.join(" "));
+    const descNorm = normalizeText(desc || hist);
 
-    const desc = (r[mapping.descriptionCol] ?? "").replace(/\s+/g, " ").trim();
-    const hist =
-      mapping.historyCol >= 0 ? (r[mapping.historyCol] ?? "").replace(/\s+/g, " ").trim() : "";
-    const extId = mapping.externalIdCol >= 0 ? (r[mapping.externalIdCol] ?? "").trim() : "";
-    const bal = mapping.balanceCol >= 0 ? parseStatementAmount(r[mapping.balanceCol] ?? "") : null;
-
-    const finalDesc = desc || hist || "Movimento bancário";
-    const normDesc = normalizeText(finalDesc);
-    if (
-      normDesc === "saldo anterior" ||
-      normDesc === "saldo inicial" ||
-      normDesc === "saldo final"
-    ) {
+    // Check summary / balance / footer lines and capture opening/closing balance when available
+    if (isSummaryOrMetaLine(joinedNorm, descNorm)) {
+      if (joinedNorm.includes("saldo anterior") || joinedNorm.includes("saldo inicial")) {
+        const val = extractSummaryBalanceFromRow(r, m.balanceCol, m.amountCol);
+        if (val !== null && fileOpeningBalance === null) fileOpeningBalance = val;
+      } else if (
+        joinedNorm.includes("saldo final") ||
+        joinedNorm.includes("saldo atual") ||
+        joinedNorm.includes("saldo disponivel")
+      ) {
+        const val = extractSummaryBalanceFromRow(r, m.balanceCol, m.amountCol);
+        if (val !== null) fileClosingBalance = val;
+      }
       continue;
     }
+
+    const rawAmountPreview =
+      m.amountMode === "split"
+        ? [
+            m.debitCol >= 0 && r[m.debitCol]?.trim() ? `D: ${r[m.debitCol]!.trim()}` : "",
+            m.creditCol >= 0 && r[m.creditCol]?.trim() ? `C: ${r[m.creditCol]!.trim()}` : "",
+          ]
+            .filter(Boolean)
+            .join(" / ")
+        : m.amountMode === "type_col"
+          ? [
+              m.amountCol >= 0 ? (r[m.amountCol] ?? "").trim() : "",
+              m.typeCol >= 0 && r[m.typeCol]?.trim() ? `(${r[m.typeCol]!.trim()})` : "",
+            ]
+              .filter(Boolean)
+              .join(" ")
+          : m.amountCol >= 0
+            ? (r[m.amountCol] ?? "").trim()
+            : "";
+
+    const pushError = (reason: string) => {
+      errorRows.push({
+        rowNumber: i + 1,
+        rawText: nonEmptyCells.join(" · ").slice(0, 220),
+        rawDate: dateRaw,
+        rawDescription: desc || hist || nonEmptyCells[0] || "",
+        rawAmount: rawAmountPreview,
+        reason,
+      });
+    };
+
+    const txnDate = parseStatementDate(dateRaw);
+    if (!txnDate) {
+      // Ignore single-cell footer/disclaimer lines that clearly are not data rows
+      if (!dateRaw && !rawAmountPreview && nonEmptyCells.length === 1) continue;
+      if (dateRaw) {
+        pushError(`Data inválida ("${dateRaw}").`);
+      } else {
+        pushError("Data ausente na coluna selecionada.");
+      }
+      continue;
+    }
+
+    let amount: number | null = null;
+    if (m.amountMode === "signed") {
+      if (m.amountCol < 0) {
+        pushError("Nenhuma coluna de valor selecionada.");
+        continue;
+      }
+      const rawVal = (r[m.amountCol] ?? "").trim();
+      const parsed = parseStatementAmount(rawVal);
+      if (parsed === null) {
+        pushError(rawVal ? `Valor inválido ("${rawVal}").` : "Valor ausente na coluna de valor.");
+        continue;
+      }
+      if (toCents(parsed) === 0) {
+        pushError("Valor zerado (R$ 0,00).");
+        continue;
+      }
+      amount = m.invertSign ? fromCents(-toCents(parsed)) : fromCents(toCents(parsed));
+    } else if (m.amountMode === "split") {
+      const debitRaw = m.debitCol >= 0 ? (r[m.debitCol] ?? "").trim() : "";
+      const creditRaw = m.creditCol >= 0 ? (r[m.creditCol] ?? "").trim() : "";
+      const debit = debitRaw ? parseStatementAmount(debitRaw) : null;
+      const credit = creditRaw ? parseStatementAmount(creditRaw) : null;
+
+      if (debitRaw && debit === null) {
+        pushError(`Valor inválido na coluna Débito ("${debitRaw}").`);
+        continue;
+      }
+      if (creditRaw && credit === null) {
+        pushError(`Valor inválido na coluna Crédito ("${creditRaw}").`);
+        continue;
+      }
+
+      const debitCents = debit !== null ? Math.abs(toCents(debit)) : 0;
+      const creditCents = credit !== null ? Math.abs(toCents(credit)) : 0;
+
+      if (debitCents > 0 && creditCents > 0) {
+        pushError("Débito e Crédito preenchidos simultaneamente na mesma linha.");
+        continue;
+      }
+      if (debitCents === 0 && creditCents === 0) {
+        pushError(
+          debitRaw || creditRaw
+            ? "Valor zerado (R$ 0,00)."
+            : "Débito e Crédito ausentes nesta linha.",
+        );
+        continue;
+      }
+      amount = creditCents > 0 ? fromCents(creditCents) : fromCents(-debitCents);
+    } else {
+      // type_col mode
+      if (m.amountCol < 0) {
+        pushError("Nenhuma coluna de valor selecionada.");
+        continue;
+      }
+      const rawVal = (r[m.amountCol] ?? "").trim();
+      const parsed = parseStatementAmount(rawVal);
+      if (parsed === null) {
+        pushError(rawVal ? `Valor inválido ("${rawVal}").` : "Valor ausente na coluna de valor.");
+        continue;
+      }
+      const absCents = Math.abs(toCents(parsed));
+      if (absCents === 0) {
+        pushError("Valor zerado (R$ 0,00).");
+        continue;
+      }
+      if (m.typeCol < 0) {
+        pushError("Selecione a coluna de Tipo/Natureza (D/C ou Entrada/Saída).");
+        continue;
+      }
+      const typeRaw = (r[m.typeCol] ?? "").trim();
+      const dir = parseDirectionIndicator(typeRaw);
+      if (!dir) {
+        pushError(
+          typeRaw
+            ? `Tipo/Natureza não reconhecido ("${typeRaw}"). Esperado D/C ou Entrada/Saída.`
+            : "Tipo/Natureza ausente na coluna selecionada.",
+        );
+        continue;
+      }
+      amount = dir === "in" ? fromCents(absCents) : fromCents(-absCents);
+    }
+
+    const extId = m.externalIdCol >= 0 ? (r[m.externalIdCol] ?? "").trim() : "";
+    const bal = m.balanceCol >= 0 ? parseStatementAmount(r[m.balanceCol] ?? "") : null;
+    const finalDesc = desc || hist || "Movimento bancário";
 
     rows.push({
       txnDate,
@@ -1006,7 +1543,65 @@ export function extractRowsWithMapping(
     });
   }
 
-  return rows;
+  return { rows, errorRows, fileOpeningBalance, fileClosingBalance };
+}
+
+export function extractRowsWithMapping(
+  grid: readonly string[][],
+  mapping: ColumnMapping,
+  sourceLabel = "Planilha",
+): RawParsedTxn[] {
+  return extractRowsWithMappingDetailed(grid, mapping, sourceLabel).rows;
+}
+
+/**
+ * Converts line-oriented generic PDF text into a clean tabular grid
+ * [Data, Descrição, Valor, Saldo?] so any bank PDF can be manually mapped.
+ */
+export function buildGenericPdfGrid(lines: readonly string[]): string[][] {
+  const rows: string[][] = [["Data", "Descrição", "Valor", "Saldo"]];
+  const dateLeadRe =
+    /^(\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}(?:\s+de\s+|[\s/.-]+)[A-Za-zÀ-ÿ]{3,10}(?:\s+de\s+|[\s/.-]+)\d{2,4})\s+(.+)$/i;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const norm = normalizeText(line);
+
+    // Preserve summary balance lines so balance reconciliation works
+    if (
+      norm.includes("saldo anterior") ||
+      norm.includes("saldo inicial") ||
+      norm.includes("saldo final") ||
+      norm.includes("saldo atual")
+    ) {
+      const moneys = extractMoneyTokens(line);
+      if (moneys.length > 0) {
+        rows.push(["", line.slice(0, 120), "", moneys[moneys.length - 1]!.raw]);
+      }
+      continue;
+    }
+
+    const dm = dateLeadRe.exec(line);
+    if (!dm) continue;
+    const dateToken = dm[1] ?? "";
+    const rest = (dm[2] ?? "").trim();
+    const moneys = extractMoneyTokens(rest);
+    if (moneys.length >= 2) {
+      const amtToken = moneys[moneys.length - 2]!;
+      const balToken = moneys[moneys.length - 1]!;
+      const desc = rest.slice(0, amtToken.index).replace(/\s+/g, " ").trim();
+      rows.push([dateToken, desc, amtToken.raw, balToken.raw]);
+    } else if (moneys.length === 1) {
+      const amtToken = moneys[0]!;
+      const desc = rest.slice(0, amtToken.index).replace(/\s+/g, " ").trim();
+      rows.push([dateToken, desc, amtToken.raw, ""]);
+    } else {
+      rows.push([dateToken, rest, "", ""]);
+    }
+  }
+
+  return rows.length > 1 ? rows : [];
 }
 
 // ---- Balance Validation & Deduplication ----
@@ -1033,6 +1628,7 @@ function isDescendingOrder(rows: readonly RawParsedTxn[]): boolean {
 
 export function buildStatementReview(params: {
   rawRows: readonly RawParsedTxn[];
+  errorRows?: readonly ParsedStatementErrorRow[];
   bankAccountId: string;
   currency: string;
   format: StatementFormat;
@@ -1047,9 +1643,13 @@ export function buildStatementReview(params: {
   existingKeys: readonly ExistingTransactionKey[];
   mapping: ColumnMapping | null;
   notes?: string[];
+  needsManualMapping?: boolean;
+  usedSavedMapping?: boolean;
+  effectiveGrid?: string[][] | null;
 }): ParsedStatementResult {
   const notes = [...(params.notes ?? [])];
   const warnings: string[] = [];
+  const errorRows = [...(params.errorRows ?? [])];
 
   // Normalize chronological order (oldest -> newest)
   const descending = isDescendingOrder(params.rawRows);
@@ -1067,10 +1667,14 @@ export function buildStatementReview(params: {
 
   // Track same-day identical signature counts to avoid false self-duplicates in the same file
   const occurrenceCounter = new Map<string, number>();
+  const seenExternalIdsInFile = new Set<string>();
+  const seenHashesInFile = new Set<string>();
+  const seenSigWithBalanceInFile = new Set<string>();
 
   let totalInCents = 0;
   let totalOutCents = 0;
   let rowDiscontinuities = 0;
+  let intraFileDuplicates = 0;
   let prevBalanceCents: number | null = null;
 
   const parsedRows: ParsedStatementRow[] = chronological.map((row, idx) => {
@@ -1087,6 +1691,9 @@ export function buildStatementReview(params: {
       ? `ext_${stableHexHash(`${params.bankAccountId}|${row.externalId}|${row.txnDate}|${amountCents}`)}`
       : `row_${stableHexHash(`${baseSig}|${occ}`)}`;
 
+    const sigWithBalance =
+      row.bankBalance !== null ? `${baseSig}|${toCents(row.bankBalance)}` : null;
+
     let isDuplicate = false;
     let duplicateReason: string | null = null;
     if (row.externalId && existingExternalIds.has(row.externalId)) {
@@ -1095,7 +1702,23 @@ export function buildStatementReview(params: {
     } else if (existingHashes.has(dedupeHash)) {
       isDuplicate = true;
       duplicateReason = "Movimento idêntico (data, valor e descrição) já existente nesta conta.";
+    } else if (row.externalId && seenExternalIdsInFile.has(row.externalId)) {
+      isDuplicate = true;
+      intraFileDuplicates++;
+      duplicateReason = `ID da operação (${row.externalId}) repetido neste mesmo arquivo.`;
+    } else if (seenHashesInFile.has(dedupeHash)) {
+      isDuplicate = true;
+      intraFileDuplicates++;
+      duplicateReason = "Movimento repetido neste mesmo arquivo.";
+    } else if (sigWithBalance && seenSigWithBalanceInFile.has(sigWithBalance)) {
+      isDuplicate = true;
+      intraFileDuplicates++;
+      duplicateReason = "Linha idêntica com o mesmo saldo repetida neste mesmo arquivo.";
     }
+
+    if (row.externalId) seenExternalIdsInFile.add(row.externalId);
+    seenHashesInFile.add(dedupeHash);
+    if (sigWithBalance) seenSigWithBalanceInFile.add(sigWithBalance);
 
     let hasBalanceWarning = false;
     if (row.bankBalance !== null) {
@@ -1129,6 +1752,12 @@ export function buildStatementReview(params: {
       selected: !isDuplicate,
     };
   });
+
+  if (intraFileDuplicates > 0) {
+    warnings.push(
+      `${intraFileDuplicates} linha(s) duplicada(s) dentro do próprio arquivo foram detectadas e desmarcadas automaticamente.`,
+    );
+  }
 
   const netChangeCents = totalInCents - totalOutCents;
 
@@ -1196,6 +1825,7 @@ export function buildStatementReview(params: {
     openingBalance,
     closingBalance,
     rows: parsedRows,
+    errorRows,
     balanceValidation: {
       openingBalance,
       closingBalance,
@@ -1211,6 +1841,9 @@ export function buildStatementReview(params: {
     notes,
     warnings,
     mapping: params.mapping,
+    needsManualMapping: Boolean(params.needsManualMapping),
+    usedSavedMapping: Boolean(params.usedSavedMapping),
+    effectiveGrid: params.effectiveGrid ?? null,
   };
 }
 
@@ -1231,28 +1864,56 @@ export function parseStatementInput(
     currency: string;
     existingKeys: readonly ExistingTransactionKey[];
     manualMapping?: ColumnMapping | null;
+    savedMapping?: ColumnMapping | null;
   },
 ): ParsedStatementResult {
   const baseNotes = [...(input.notes ?? [])];
 
-  // Manual mapping override on any tabular input
-  if (options.manualMapping && input.grid) {
-    const rawRows = extractRowsWithMapping(input.grid, options.manualMapping, "Mapeamento manual");
-    return buildStatementReview({
-      rawRows,
-      bankAccountId: options.bankAccountId,
-      currency: options.currency,
-      format: input.format,
-      parserName: "manual_table",
-      parserLabel: "Mapeamento manual de colunas",
-      detectedInstitution: null,
-      detectedAccount: null,
-      fileOpeningBalance: null,
-      fileClosingBalance: null,
-      existingKeys: options.existingKeys,
-      mapping: options.manualMapping,
-      notes: [...baseNotes, "Colunas aplicadas pelo mapeamento manual."],
-    });
+  const resolveEffectivePdfGrid = (): string[][] => {
+    const rawGrid = input.grid ?? [];
+    const rawMaxCols =
+      rawGrid.length > 0 ? Math.max(...rawGrid.slice(0, 30).map((r) => r.length)) : 0;
+    if (rawGrid.length >= 2 && rawMaxCols >= 3) {
+      const guessed = guessStatementMapping(rawGrid);
+      const test = extractRowsWithMappingDetailed(rawGrid, guessed, "PDF");
+      if (test.rows.length > 0) return rawGrid;
+    }
+    if (input.pdfLines && input.pdfLines.length > 0) {
+      const lineGrid = buildGenericPdfGrid(input.pdfLines);
+      if (lineGrid.length > 1) return lineGrid;
+    }
+    return rawGrid;
+  };
+
+  // Manual mapping override on any tabular/PDF input
+  if (options.manualMapping) {
+    const manualGrid = input.format === "pdf" ? resolveEffectivePdfGrid() : (input.grid ?? []);
+    if (manualGrid.length > 0) {
+      const extracted = extractRowsWithMappingDetailed(
+        manualGrid,
+        options.manualMapping,
+        "Mapeamento manual",
+      );
+      return buildStatementReview({
+        rawRows: extracted.rows,
+        errorRows: extracted.errorRows,
+        bankAccountId: options.bankAccountId,
+        currency: options.currency,
+        format: input.format,
+        parserName: "manual_table",
+        parserLabel: "Mapeamento manual de colunas",
+        detectedInstitution: null,
+        detectedAccount: null,
+        fileOpeningBalance: extracted.fileOpeningBalance,
+        fileClosingBalance: extracted.fileClosingBalance,
+        existingKeys: options.existingKeys,
+        mapping: resolveColumnMapping(options.manualMapping),
+        notes: [...baseNotes, "Colunas aplicadas pelo mapeamento manual."],
+        needsManualMapping: false,
+        usedSavedMapping: false,
+        effectiveGrid: manualGrid,
+      });
+    }
   }
 
   // OFX
@@ -1260,6 +1921,7 @@ export function parseStatementInput(
     const parsed = parseOfxStatement(input.text);
     return buildStatementReview({
       rawRows: parsed.rows,
+      errorRows: [],
       bankAccountId: options.bankAccountId,
       currency: parsed.currency || options.currency,
       format: "ofx",
@@ -1274,10 +1936,13 @@ export function parseStatementInput(
       existingKeys: options.existingKeys,
       mapping: null,
       notes: [...baseNotes, ...parsed.notes],
+      needsManualMapping: false,
+      usedSavedMapping: false,
+      effectiveGrid: null,
     });
   }
 
-  // PDF specialized parsers (Mercado Pago PDF & Banco Inter PDF)
+  // PDF specialized parsers (Mercado Pago PDF & Banco Inter PDF — zero regression)
   if (input.format === "pdf" && input.pdfLines && input.pdfLines.length > 0) {
     const joinedTop = normalizeText(input.pdfLines.slice(0, 35).join("\n"));
     const isMp =
@@ -1292,8 +1957,11 @@ export function parseStatementInput(
     if (isMp) {
       const mp = parseMercadoPagoPdfLines(input.pdfLines);
       if (mp.rows.length > 0) {
+        const pdfGrid =
+          input.grid && input.grid.length > 0 ? input.grid : resolveEffectivePdfGrid();
         return buildStatementReview({
           rawRows: mp.rows,
+          errorRows: [],
           bankAccountId: options.bankAccountId,
           currency: options.currency,
           format: "pdf",
@@ -1304,8 +1972,11 @@ export function parseStatementInput(
           fileOpeningBalance: mp.openingBalance,
           fileClosingBalance: mp.closingBalance,
           existingKeys: options.existingKeys,
-          mapping: input.grid ? guessStatementMapping(input.grid) : null,
+          mapping: pdfGrid.length > 0 ? guessStatementMapping(pdfGrid) : null,
           notes: [...baseNotes, ...mp.notes],
+          needsManualMapping: false,
+          usedSavedMapping: false,
+          effectiveGrid: pdfGrid.length > 0 ? pdfGrid : null,
         });
       }
     }
@@ -1313,8 +1984,11 @@ export function parseStatementInput(
     if (isInter) {
       const inter = parseInterPdfLines(input.pdfLines);
       if (inter.rows.length > 0) {
+        const pdfGrid =
+          input.grid && input.grid.length > 0 ? input.grid : resolveEffectivePdfGrid();
         return buildStatementReview({
           rawRows: inter.rows,
+          errorRows: [],
           bankAccountId: options.bankAccountId,
           currency: options.currency,
           format: "pdf",
@@ -1325,49 +1999,77 @@ export function parseStatementInput(
           fileOpeningBalance: inter.openingBalance,
           fileClosingBalance: inter.closingBalance,
           existingKeys: options.existingKeys,
-          mapping: input.grid ? guessStatementMapping(input.grid) : null,
+          mapping: pdfGrid.length > 0 ? guessStatementMapping(pdfGrid) : null,
           notes: [...baseNotes, ...inter.notes],
+          needsManualMapping: false,
+          usedSavedMapping: false,
+          effectiveGrid: pdfGrid.length > 0 ? pdfGrid : null,
         });
       }
     }
 
-    // Try both PDF parsers heuristically before falling back to table mapping
-    const mpTry = parseMercadoPagoPdfLines(input.pdfLines);
-    const interTry = parseInterPdfLines(input.pdfLines);
-    if (mpTry.rows.length > 0 && mpTry.rows.length >= interTry.rows.length) {
-      return buildStatementReview({
-        rawRows: mpTry.rows,
-        bankAccountId: options.bankAccountId,
-        currency: options.currency,
-        format: "pdf",
-        parserName: "mercadopago_pdf",
-        parserLabel: "PDF estruturado (padrão Mercado Pago)",
-        detectedInstitution: null,
-        detectedAccount: null,
-        fileOpeningBalance: mpTry.openingBalance,
-        fileClosingBalance: mpTry.closingBalance,
-        existingKeys: options.existingKeys,
-        mapping: input.grid ? guessStatementMapping(input.grid) : null,
-        notes: [...baseNotes, ...mpTry.notes],
-      });
+    // Generic PDF (any other bank): convert to structured grid and open manual mapping (or apply saved mapping)
+    const genericPdfGrid = resolveEffectivePdfGrid();
+    if (
+      options.savedMapping &&
+      genericPdfGrid.length > 0 &&
+      isMappingCompatibleWithGrid(options.savedMapping, genericPdfGrid)
+    ) {
+      const savedRes = extractRowsWithMappingDetailed(
+        genericPdfGrid,
+        options.savedMapping,
+        "PDF (layout salvo)",
+      );
+      if (savedRes.rows.length > 0) {
+        return buildStatementReview({
+          rawRows: savedRes.rows,
+          errorRows: savedRes.errorRows,
+          bankAccountId: options.bankAccountId,
+          currency: options.currency,
+          format: "pdf",
+          parserName: "manual_table",
+          parserLabel: "PDF genérico (layout salvo da conta)",
+          detectedInstitution: null,
+          detectedAccount: null,
+          fileOpeningBalance: savedRes.fileOpeningBalance,
+          fileClosingBalance: savedRes.fileClosingBalance,
+          existingKeys: options.existingKeys,
+          mapping: resolveColumnMapping(options.savedMapping),
+          notes: [
+            ...baseNotes,
+            "Layout salvo desta conta aplicado automaticamente ao PDF. Você pode ajustar o mapeamento se necessário.",
+          ],
+          needsManualMapping: false,
+          usedSavedMapping: true,
+          effectiveGrid: genericPdfGrid,
+        });
+      }
     }
-    if (interTry.rows.length > 0) {
-      return buildStatementReview({
-        rawRows: interTry.rows,
-        bankAccountId: options.bankAccountId,
-        currency: options.currency,
-        format: "pdf",
-        parserName: "inter_pdf",
-        parserLabel: "PDF agrupado por data (padrão Banco Inter)",
-        detectedInstitution: null,
-        detectedAccount: null,
-        fileOpeningBalance: interTry.openingBalance,
-        fileClosingBalance: interTry.closingBalance,
-        existingKeys: options.existingKeys,
-        mapping: input.grid ? guessStatementMapping(input.grid) : null,
-        notes: [...baseNotes, ...interTry.notes],
-      });
-    }
+
+    const guessedPdf = guessStatementMapping(genericPdfGrid);
+    const extractedPdf = extractRowsWithMappingDetailed(genericPdfGrid, guessedPdf, "PDF");
+    return buildStatementReview({
+      rawRows: extractedPdf.rows,
+      errorRows: extractedPdf.errorRows,
+      bankAccountId: options.bankAccountId,
+      currency: options.currency,
+      format: "pdf",
+      parserName: "manual_table",
+      parserLabel: "PDF genérico (mapeamento manual)",
+      detectedInstitution: null,
+      detectedAccount: null,
+      fileOpeningBalance: extractedPdf.fileOpeningBalance,
+      fileClosingBalance: extractedPdf.fileClosingBalance,
+      existingKeys: options.existingKeys,
+      mapping: guessedPdf,
+      notes: [
+        ...baseNotes,
+        "Layout de PDF não reconhecido automaticamente. Confira e ajuste as colunas no mapeamento manual antes de confirmar.",
+      ],
+      needsManualMapping: true,
+      usedSavedMapping: false,
+      effectiveGrid: genericPdfGrid,
+    });
   }
 
   // Tabular CSV / XLS / XLSX / fallback PDF grid
@@ -1377,6 +2079,7 @@ export function parseStatementInput(
     const mp = parseMercadoPagoTable(grid);
     return buildStatementReview({
       rawRows: mp.rows,
+      errorRows: [],
       bankAccountId: options.bankAccountId,
       currency: options.currency,
       format: input.format,
@@ -1389,6 +2092,9 @@ export function parseStatementInput(
       existingKeys: options.existingKeys,
       mapping: mp.mapping,
       notes: [...baseNotes, ...mp.notes],
+      needsManualMapping: false,
+      usedSavedMapping: false,
+      effectiveGrid: grid,
     });
   }
 
@@ -1396,6 +2102,7 @@ export function parseStatementInput(
     const inter = parseInterCsv(grid);
     return buildStatementReview({
       rawRows: inter.rows,
+      errorRows: [],
       bankAccountId: options.bankAccountId,
       currency: options.currency,
       format: input.format,
@@ -1408,27 +2115,67 @@ export function parseStatementInput(
       existingKeys: options.existingKeys,
       mapping: inter.mapping,
       notes: [...baseNotes, ...inter.notes],
+      needsManualMapping: false,
+      usedSavedMapping: false,
+      effectiveGrid: grid,
     });
   }
 
+  // Try saved per-bank mapping before falling back to heuristic + opening manual mapping
+  if (options.savedMapping && isMappingCompatibleWithGrid(options.savedMapping, grid)) {
+    const savedExtracted = extractRowsWithMappingDetailed(
+      grid,
+      options.savedMapping,
+      input.format.toUpperCase(),
+    );
+    if (savedExtracted.rows.length > 0) {
+      return buildStatementReview({
+        rawRows: savedExtracted.rows,
+        errorRows: savedExtracted.errorRows,
+        bankAccountId: options.bankAccountId,
+        currency: options.currency,
+        format: input.format,
+        parserName: "manual_table",
+        parserLabel: "Layout salvo da conta",
+        detectedInstitution: null,
+        detectedAccount: null,
+        fileOpeningBalance: savedExtracted.fileOpeningBalance,
+        fileClosingBalance: savedExtracted.fileClosingBalance,
+        existingKeys: options.existingKeys,
+        mapping: resolveColumnMapping(options.savedMapping),
+        notes: [
+          ...baseNotes,
+          "Mapeamento salvo para esta conta bancária aplicado automaticamente. Você pode ajustar se necessário.",
+        ],
+        needsManualMapping: false,
+        usedSavedMapping: true,
+        effectiveGrid: grid,
+      });
+    }
+  }
+
   const guessed = guessStatementMapping(grid);
-  const rows = extractRowsWithMapping(grid, guessed, input.format.toUpperCase());
+  const extracted = extractRowsWithMappingDetailed(grid, guessed, input.format.toUpperCase());
   return buildStatementReview({
-    rawRows: rows,
+    rawRows: extracted.rows,
+    errorRows: extracted.errorRows,
     bankAccountId: options.bankAccountId,
     currency: options.currency,
     format: input.format,
     parserName: "manual_table",
-    parserLabel: "Tabela genérica (ajuste as colunas se necessário)",
+    parserLabel: "Layout genérico (mapeamento manual)",
     detectedInstitution: null,
     detectedAccount: null,
-    fileOpeningBalance: null,
-    fileClosingBalance: null,
+    fileOpeningBalance: extracted.fileOpeningBalance,
+    fileClosingBalance: extracted.fileClosingBalance,
     existingKeys: options.existingKeys,
     mapping: guessed,
     notes: [
       ...baseNotes,
-      "Layout genérico detectado automaticamente. Você pode ajustar o mapeamento de colunas se preferir.",
+      "Layout não reconhecido automaticamente. Mapeamento manual aberto com sugestão inicial de colunas — confira a prévia antes de confirmar.",
     ],
+    needsManualMapping: true,
+    usedSavedMapping: false,
+    effectiveGrid: grid,
   });
 }

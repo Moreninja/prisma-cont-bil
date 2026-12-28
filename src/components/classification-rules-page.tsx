@@ -1,26 +1,38 @@
 import { useQuery } from "@tanstack/react-query";
-import { listContacts } from "@/integrations/firebase/db";
+import { listContacts, saveCategory, type ContactRecord } from "@/integrations/firebase/db";
+import { readContactsFromMirror } from "@/integrations/firebase/mirror-reads";
 import { useMemo, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import { useEntity } from "@/hooks/use-entity";
+import { usePeriod } from "@/hooks/use-period";
 import { keys, useAccounts, useBankAccounts, useCategories } from "@/hooks/use-cadastros";
-import { useBankTransactions } from "@/hooks/use-extratos";
+import { useBankTransactionsScoped } from "@/hooks/use-extratos";
 import {
   financeiroKeys,
   useClassificationRules,
-  useFinancialTransactions,
+  useFinancialTransactionsScoped,
   type ClassificationRule,
 } from "@/hooks/use-financeiro";
-import { saveCategory } from "@/integrations/firebase/db";
 import {
   applyRuleMatchesInBatch,
   deleteClassificationRule,
+  listFinancialTransactionsScoped,
   saveClassificationRule,
   toggleClassificationRuleActive,
 } from "@/integrations/firebase/accounting-db";
+import {
+  CATALOG_GC_TIME_MS,
+  CATALOG_QUERY_STALE_TIME_MS,
+  clearCatalogCache,
+  readCatalogCache,
+  writeCatalogCache,
+} from "@/lib/catalog-cache";
+import { removeRuleFromCache, upsertRuleInCache } from "@/lib/query-cache-patch";
 import { findMatchingRule, matchesClassificationRule } from "@/lib/accounting";
 import { formatMoney, friendlyError, normalizeText, parseMoneyInput } from "@/lib/format";
+import { getBankLedgerDisplayName, getBankSelectorLabel } from "@/lib/bank-display";
+import { QueryErrorState } from "@/components/query-error-state";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -62,6 +74,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import { AccountCombobox } from "@/components/account-combobox";
+import { CategoryPicker } from "@/components/category-picker";
 import { toast } from "sonner";
 import { History, MoreHorizontal, Pencil, Play, Plus, Search, Trash2, Wand2 } from "lucide-react";
 
@@ -111,18 +124,7 @@ export function ClassificationRulesPage() {
   const { user } = useAuth();
   const { entity, canEdit } = useEntity();
   const queryClient = useQueryClient();
-  const { data: contacts = [] } = useQuery({
-    queryKey: ["contacts", entity.id, user?.uid],
-    enabled: !!user,
-    queryFn: () => listContacts(entity.id, user!.uid),
-  });
-
-  const { data: rules = [], isLoading } = useClassificationRules(entity.id);
-  const { data: financialTxns = [] } = useFinancialTransactions(entity.id);
-  const { data: bankTxns = [] } = useBankTransactions(entity.id);
-  const { data: bankAccounts = [] } = useBankAccounts(entity.id);
-  const { data: categories = [] } = useCategories(entity.id);
-  const { data: accounts = [] } = useAccounts(entity.id);
+  const period = usePeriod(entity.id);
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive">("all");
@@ -134,6 +136,51 @@ export function ClassificationRulesPage() {
   const [quickCatAccountId, setQuickCatAccountId] = useState("");
   const [busy, setBusy] = useState(false);
   const [applying, setApplying] = useState(false);
+
+  const uid = user?.uid ?? "";
+  const cachedContacts = uid ? readCatalogCache<ContactRecord[]>(uid, entity.id, "contacts") : null;
+  const { data: contacts = [] } = useQuery({
+    queryKey: ["contacts", entity.id, user?.uid],
+    enabled: Boolean(uid),
+    staleTime: CATALOG_QUERY_STALE_TIME_MS,
+    gcTime: CATALOG_GC_TIME_MS,
+    ...(cachedContacts
+      ? { initialData: cachedContacts.data, initialDataUpdatedAt: cachedContacts.updatedAt }
+      : {}),
+    queryFn: async () => {
+      const mirrored = await readContactsFromMirror(uid, entity.id);
+      if (mirrored !== null) {
+        writeCatalogCache(uid, entity.id, "contacts", mirrored);
+        return mirrored;
+      }
+      const data = await listContacts(entity.id, uid);
+      writeCatalogCache(uid, entity.id, "contacts", data);
+      return data;
+    },
+  });
+
+  const {
+    data: rules = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useClassificationRules(entity.id);
+
+  // Scope financial/bank transactions to the active period AND load lazily only when editing a rule
+  const periodScope = useMemo(
+    () => ({ startDate: period.start, endDate: period.end }),
+    [period.start, period.end],
+  );
+  const { data: financialTxns = [] } = useFinancialTransactionsScoped(entity.id, periodScope, {
+    enabled: Boolean(form),
+  });
+  const { data: bankTxns = [] } = useBankTransactionsScoped(entity.id, periodScope, {
+    enabled: Boolean(form),
+  });
+  const { data: bankAccounts = [] } = useBankAccounts(entity.id);
+  const { data: categories = [] } = useCategories(entity.id);
+  const { data: accounts = [] } = useAccounts(entity.id);
 
   const bankById = useMemo(() => new Map(bankAccounts.map((b) => [b.id, b])), [bankAccounts]);
   const categoryById = useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
@@ -164,7 +211,7 @@ export function ClassificationRulesPage() {
         map.set(key, {
           text,
           count: 1,
-          sampleBank: bank ? bank.institution_name : "",
+          sampleBank: bank ? getBankLedgerDisplayName(bank, accountById) : "",
         });
       }
     };
@@ -184,7 +231,7 @@ export function ClassificationRulesPage() {
     return [...map.values()].sort(
       (a, b) => b.count - a.count || a.text.localeCompare(b.text, "pt-BR"),
     );
-  }, [financialTxns, bankTxns, bankById]);
+  }, [financialTxns, bankTxns, bankById, accountById]);
 
   const filteredHistoryOptions = useMemo(() => {
     const q = normalizeText(historySearch);
@@ -309,6 +356,7 @@ export function ClassificationRulesPage() {
         ledger_account_id: quickCatAccountId,
         is_active: true,
       });
+      clearCatalogCache(user.uid, entity.id, "categories");
       await queryClient.invalidateQueries({ queryKey: keys.categories(entity.id) });
       if (form) {
         setForm({ ...form, set_category_id: createdId });
@@ -388,7 +436,7 @@ export function ClassificationRulesPage() {
 
     setBusy(true);
     try {
-      await saveClassificationRule(entity.id, user.uid, form.id, {
+      const savedRule = await saveClassificationRule(entity.id, user.uid, form.id, {
         name,
         priority: priorityNum,
         is_active: form.is_active,
@@ -403,11 +451,16 @@ export function ClassificationRulesPage() {
         set_category_id: setCategoryId,
         set_reference: setReference,
       });
+      upsertRuleInCache(queryClient, financeiroKeys.rules(entity.id), savedRule, {
+        uid: user.uid,
+        entityId: entity.id,
+        kind: "rules",
+      });
 
       let applied = 0;
       if (form.apply_now && form.is_active) {
         const probeRule = {
-          id: form.id ?? "new",
+          id: savedRule.id,
           name,
           priority: priorityNum,
           is_active: true,
@@ -472,10 +525,12 @@ export function ClassificationRulesPage() {
         }
       }
 
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: financeiroKeys.rules(entity.id) }),
-        queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) }),
-      ]);
+      if (applied > 0) {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["financial-transactions", entity.id] }),
+          queryClient.invalidateQueries({ queryKey: ["financial-transactions-scoped", entity.id] }),
+        ]);
+      }
       toast.success(
         applied > 0
           ? `Regra salva e aplicada em ${applied} movimentação(ões).`
@@ -492,10 +547,20 @@ export function ClassificationRulesPage() {
   }
 
   async function handleToggleActive(rule: ClassificationRule) {
+    if (!user) return;
     setBusy(true);
     try {
       await toggleClassificationRuleActive(entity.id, rule.id, !rule.is_active);
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.rules(entity.id) });
+      upsertRuleInCache(
+        queryClient,
+        financeiroKeys.rules(entity.id),
+        {
+          ...rule,
+          is_active: !rule.is_active,
+          updated_at: new Date().toISOString(),
+        },
+        { uid: user.uid, entityId: entity.id, kind: "rules" },
+      );
       toast.success(rule.is_active ? "Regra inativada." : "Regra ativada.");
     } catch (err) {
       toast.error(friendlyError(err, "Erro ao alterar status da regra."));
@@ -505,11 +570,15 @@ export function ClassificationRulesPage() {
   }
 
   async function handleDelete() {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !user) return;
     setBusy(true);
     try {
       await deleteClassificationRule(entity.id, deleteTarget.id);
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.rules(entity.id) });
+      removeRuleFromCache(queryClient, financeiroKeys.rules(entity.id), deleteTarget.id, {
+        uid: user.uid,
+        entityId: entity.id,
+        kind: "rules",
+      });
       toast.success("Regra excluída.");
       setDeleteTarget(null);
     } catch (err) {
@@ -520,12 +589,18 @@ export function ClassificationRulesPage() {
   }
 
   async function handleApplyRules() {
+    if (!user) return;
     if (activeRulesCount === 0) {
       toast.info("Nenhuma regra ativa cadastrada.");
       return;
     }
     setApplying(true);
     try {
+      const pendingTxns = await listFinancialTransactionsScoped(entity.id, user.uid, {
+        startDate: period.start,
+        endDate: period.end,
+        accountingStatus: "pending",
+      });
       const updates: Array<{
         txnId: string;
         contactId: string | null;
@@ -534,7 +609,7 @@ export function ClassificationRulesPage() {
         classificationStatus: "pending" | "partial" | "classified" | "review" | "ignored";
       }> = [];
 
-      for (const txn of financialTxns) {
+      for (const txn of pendingTxns) {
         if (
           txn.accounting_status !== "pending" ||
           txn.is_transfer ||
@@ -580,12 +655,15 @@ export function ClassificationRulesPage() {
       }
 
       if (updates.length === 0) {
-        toast.info("Nenhuma movimentação pendente correspondeu às regras ativas.");
+        toast.info("Nenhuma movimentação pendente no período correspondeu às regras ativas.");
         return;
       }
 
       const count = await applyRuleMatchesInBatch(entity.id, updates);
-      await queryClient.invalidateQueries({ queryKey: financeiroKeys.financialTxns(entity.id) });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["financial-transactions", entity.id] }),
+        queryClient.invalidateQueries({ queryKey: ["financial-transactions-scoped", entity.id] }),
+      ]);
       toast.success(`${count} movimentação(ões) atualizada(s) pelas regras.`);
     } catch (err) {
       toast.error(friendlyError(err, "Erro ao aplicar regras."));
@@ -602,7 +680,7 @@ export function ClassificationRulesPage() {
     if (rule.bank_account_id) {
       const bank = bankById.get(rule.bank_account_id);
       parts.push(
-        `Conta: ${bank ? `${bank.institution_name} · ${bank.name}` : rule.bank_account_id}`,
+        `Conta: ${bank ? getBankLedgerDisplayName(bank, accountById) : rule.bank_account_id}`,
       );
     }
     if (rule.institution_name) {
@@ -620,10 +698,12 @@ export function ClassificationRulesPage() {
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold">Regras de Classificação</h1>
+    <div className="mx-auto max-w-6xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-foreground">
+            Regras de Classificação
+          </h1>
           <p className="text-sm text-muted-foreground">
             Selecione um histórico do banco, defina o termo que deve conter e associe
             automaticamente a uma categoria.
@@ -679,6 +759,12 @@ export function ClassificationRulesPage() {
 
           {isLoading ? (
             <p className="py-8 text-center text-sm text-muted-foreground">Carregando regras...</p>
+          ) : isError ? (
+            <QueryErrorState
+              error={error}
+              title="Não foi possível carregar as regras de classificação"
+              onRetry={() => void refetch()}
+            />
           ) : filteredRules.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
               <Wand2 className="size-8 text-muted-foreground/60" />
@@ -879,7 +965,7 @@ export function ClassificationRulesPage() {
                         <SelectItem value="__all__">Qualquer conta</SelectItem>
                         {bankAccounts.map((b) => (
                           <SelectItem key={b.id} value={b.id}>
-                            {b.institution_name} · {b.name}
+                            {getBankSelectorLabel(b, accountById)}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -954,26 +1040,14 @@ export function ClassificationRulesPage() {
                         + Nova categoria
                       </Button>
                     </div>
-                    <Select
+                    <CategoryPicker
+                      categories={activeCategories}
+                      accounts={accounts}
                       value={form.set_category_id}
                       onValueChange={(v) => setForm({ ...form, set_category_id: v })}
-                    >
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__none__">— Selecione —</SelectItem>
-                        {activeCategories.map((c) => {
-                          const acc = accountById.get(c.ledger_account_id);
-                          return (
-                            <SelectItem key={c.id} value={c.id}>
-                              {c.name}
-                              {acc ? ` (${acc.code})` : ""}
-                            </SelectItem>
-                          );
-                        })}
-                      </SelectContent>
-                    </Select>
+                      clearOption={{ value: "__none__", label: "— Selecione —" }}
+                      placeholder="Selecione a categoria..."
+                    />
                   </div>
                   <div className="space-y-1.5">
                     <Label>Contato padrão</Label>

@@ -6,18 +6,33 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
+  orderBy,
   runTransaction,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type QueryConstraint,
   type Timestamp,
 } from "firebase/firestore";
 import { auth, db, handleFirestoreError, OperationType } from "@/lib/firebase";
+import { assertOnlineForWrite, isBrowserOnline } from "@/lib/connectivity";
+import { readEntitiesMeta, writeEntitiesMeta } from "@/lib/local-mirror";
 import { compareCodes, expectedLevel, type AccountType } from "@/lib/accounts";
 import type { ImportAccount } from "@/lib/chart-import";
+import {
+  DEFAULT_PAGE_SIZE,
+  runWithIndexFallback,
+  safeServerCount,
+  type FirestoreCursor,
+  type PageResult,
+} from "./query-utils";
+import { applyLocalMirrorMutation } from "./sync-engine";
 
 export interface EntityRecord {
   id: string;
@@ -130,6 +145,16 @@ function defaultEntityName(user: User): string {
 export async function loadUserEntities(
   user: User,
 ): Promise<{ entities: EntityRecord[]; activeId: string | null }> {
+  if (!isBrowserOnline()) {
+    const cached = await readEntitiesMeta(user.uid);
+    if (cached && cached.entities.length > 0) {
+      return { entities: cached.entities, activeId: cached.activeId };
+    }
+    throw new Error(
+      "Sem conexão com a internet e sem cópia local de entidades neste navegador. Conecte-se para iniciar.",
+    );
+  }
+
   const entitiesPath = "entities";
   let entities: EntityRecord[] = [];
   try {
@@ -167,10 +192,13 @@ export async function loadUserEntities(
     handleFirestoreError(error, OperationType.GET, settingsPath);
   }
 
+  await writeEntitiesMeta(user.uid, entities, activeId).catch(() => {});
+
   return { entities, activeId };
 }
 
 export async function setActiveUserEntity(userId: string, entityId: string): Promise<void> {
+  assertOnlineForWrite("alterar a entidade ativa");
   const settingsPath = `user_settings/${userId}`;
   const ref = doc(db, "user_settings", userId);
   try {
@@ -195,6 +223,7 @@ export async function setActiveUserEntity(userId: string, entityId: string): Pro
 }
 
 export async function createUserEntity(userId: string, name: string): Promise<EntityRecord> {
+  assertOnlineForWrite("criar entidade");
   const cleanName = clip(name, 120) || "Minha entidade";
   const id = newDocId("ent");
   const path = `entities/${id}`;
@@ -266,9 +295,14 @@ export async function createChartAccount(
     is_active: boolean;
   },
 ): Promise<string> {
+  assertOnlineForWrite("criar conta contábil");
   const id = newDocId("acc");
   const path = `entities/${entityId}/chart_of_accounts/${id}`;
   const code = clip(input.code, 64);
+  const description = clip(input.description, 200);
+  const level = expectedLevel(code);
+  const currency =
+    input.account_type === "analytic" ? clipNullable(input.currency?.toUpperCase(), 3) : null;
   try {
     await setDoc(doc(db, "entities", entityId, "chart_of_accounts", id), {
       entityId,
@@ -276,17 +310,38 @@ export async function createChartAccount(
       code,
       shortCode: input.short_code ?? null,
 
-      description: clip(input.description, 200),
+      description,
       accountType: input.account_type,
       parentId: input.parent_id,
-      level: expectedLevel(code),
+      level,
       nature: input.nature,
-      currency:
-        input.account_type === "analytic" ? clipNullable(input.currency?.toUpperCase(), 3) : null,
+      currency,
       isActive: input.is_active,
       allowClassification: input.account_type === "analytic",
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    });
+    const nowIso = new Date().toISOString();
+    const record: AccountRecord = {
+      id,
+      entity_id: entityId,
+      code,
+      short_code: input.short_code ?? null,
+      description,
+      account_type: input.account_type,
+      parent_id: input.parent_id,
+      level,
+      nature: input.nature,
+      currency,
+      is_active: input.is_active,
+      allow_classification: input.account_type === "analytic",
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    await applyLocalMirrorMutation({
+      uid: ownerId,
+      entityId,
+      upserts: [{ collection: "chart_of_accounts", records: [record] }],
     });
     return id;
   } catch (error) {
@@ -306,22 +361,45 @@ export async function updateChartAccount(
     is_active: boolean;
   },
 ): Promise<void> {
+  assertOnlineForWrite("editar conta contábil");
   const path = `entities/${entityId}/chart_of_accounts/${accountId}`;
   const code = clip(input.code, 64);
+  const description = clip(input.description, 200);
+  const level = expectedLevel(code);
+  const currency =
+    input.account_type === "analytic" ? clipNullable(input.currency?.toUpperCase(), 3) : null;
   try {
     await updateDoc(doc(db, "entities", entityId, "chart_of_accounts", accountId), {
       code,
       shortCode: input.short_code ?? null,
-      description: clip(input.description, 200),
-      level: expectedLevel(code),
-      currency:
-        input.account_type === "analytic" ? clipNullable(input.currency?.toUpperCase(), 3) : null,
+      description,
+      level,
+      currency,
       isActive: input.is_active,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+  await applyLocalMirrorMutation({
+    uid: auth.currentUser?.uid,
+    entityId,
+    patches: [
+      {
+        collection: "chart_of_accounts",
+        ids: [accountId],
+        patch: {
+          code,
+          short_code: input.short_code ?? null,
+          description,
+          level,
+          currency,
+          is_active: input.is_active,
+          updated_at: new Date().toISOString(),
+        },
+      },
+    ],
+  });
 }
 
 export async function toggleChartAccountActive(
@@ -329,6 +407,7 @@ export async function toggleChartAccountActive(
   accountId: string,
   isActive: boolean,
 ): Promise<void> {
+  assertOnlineForWrite("alterar status da conta contábil");
   const path = `entities/${entityId}/chart_of_accounts/${accountId}`;
   try {
     await updateDoc(doc(db, "entities", entityId, "chart_of_accounts", accountId), {
@@ -338,6 +417,52 @@ export async function toggleChartAccountActive(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+  await applyLocalMirrorMutation({
+    uid: auth.currentUser?.uid,
+    entityId,
+    patches: [
+      {
+        collection: "chart_of_accounts",
+        ids: [accountId],
+        patch: { is_active: isActive, updated_at: new Date().toISOString() },
+      },
+    ],
+  });
+}
+
+export async function updateChartAccountsNature(
+  entityId: string,
+  updates: ReadonlyArray<{ accountId: string; nature: number }>,
+): Promise<number> {
+  if (updates.length === 0) return 0;
+  assertOnlineForWrite("atualizar natureza das contas");
+  let updatedCount = 0;
+  for (const item of updates) {
+    if (!Number.isInteger(item.nature) || item.nature < 1 || item.nature > 5) {
+      throw new Error(`Natureza inválida (${item.nature}) para a conta ${item.accountId}.`);
+    }
+    const path = `entities/${entityId}/chart_of_accounts/${item.accountId}`;
+    try {
+      await updateDoc(doc(db, "entities", entityId, "chart_of_accounts", item.accountId), {
+        nature: item.nature,
+        updatedAt: serverTimestamp(),
+      });
+      updatedCount += 1;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+  const nowIso = new Date().toISOString();
+  await applyLocalMirrorMutation({
+    uid: auth.currentUser?.uid,
+    entityId,
+    patches: updates.map((u) => ({
+      collection: "chart_of_accounts" as const,
+      ids: [u.accountId],
+      patch: { nature: u.nature, updated_at: nowIso },
+    })),
+  });
+  return updatedCount;
 }
 
 export async function deleteChartAccount(
@@ -345,6 +470,7 @@ export async function deleteChartAccount(
   ownerId: string,
   accountId: string,
 ): Promise<void> {
+  assertOnlineForWrite("excluir conta contábil");
   const [accounts, banks, categories] = await Promise.all([
     listChartAccounts(entityId, ownerId),
     listBankAccounts(entityId, ownerId),
@@ -353,11 +479,13 @@ export async function deleteChartAccount(
   const hasChild = accounts.some((a) => a.parent_id === accountId);
   const usedByBank = banks.some((b) => b.ledger_account_id === accountId);
   const usedByCategory = categories.some((c) => c.ledger_account_id === accountId);
-  const used = await readAll(
+  // Check at most 1 journal line (limit(1)) instead of scanning the entire collection
+  const used = await getDocs(
     query(
       collection(db, "entities", entityId, "journal_entry_lines"),
       where("ownerId", "==", ownerId),
       where("accountId", "==", accountId),
+      limit(1),
     ),
   );
   if (!used.empty || hasChild || usedByBank || usedByCategory) {
@@ -369,6 +497,11 @@ export async function deleteChartAccount(
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
+  await applyLocalMirrorMutation({
+    uid: ownerId,
+    entityId,
+    deletes: [{ collection: "chart_of_accounts", ids: [accountId] }],
+  });
 }
 
 export async function importChartAccounts(
@@ -376,34 +509,55 @@ export async function importChartAccounts(
   ownerId: string,
   incoming: readonly ImportAccount[],
 ): Promise<number> {
+  assertOnlineForWrite("importar plano de contas");
   const existing = await listChartAccounts(entityId, ownerId);
   const codeToId = new Map<string, string>(existing.map((a) => [a.code, a.id]));
   const sorted = [...incoming].sort((a, b) => a.level - b.level || compareCodes(a.code, b.code));
 
-  const toWrite: Array<{ id: string; data: Record<string, unknown> }> = [];
+  const nowIso = new Date().toISOString();
+  const toWrite: Array<{ id: string; data: Record<string, unknown>; record: AccountRecord }> = [];
   for (const item of sorted) {
     if (codeToId.has(item.code)) continue;
     const id = newDocId("acc");
     const parentId = item.parent_code ? (codeToId.get(item.parent_code) ?? null) : null;
     codeToId.set(item.code, id);
+    const code = clip(item.code, 64);
+    const description = clip(item.description, 200);
+    const currency =
+      item.account_type === "analytic" ? clipNullable(item.currency?.toUpperCase(), 3) : null;
     toWrite.push({
       id,
       data: {
         entityId,
         ownerId,
-        code: clip(item.code, 64),
+        code,
         shortCode: null,
-        description: clip(item.description, 200),
+        description,
         accountType: item.account_type,
         parentId,
         level: item.level,
         nature: item.nature,
-        currency:
-          item.account_type === "analytic" ? clipNullable(item.currency?.toUpperCase(), 3) : null,
+        currency,
         isActive: true,
         allowClassification: item.account_type === "analytic",
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
+      },
+      record: {
+        id,
+        entity_id: entityId,
+        code,
+        short_code: null,
+        description,
+        account_type: item.account_type,
+        parent_id: parentId,
+        level: item.level,
+        nature: item.nature,
+        currency,
+        is_active: true,
+        allow_classification: item.account_type === "analytic",
+        created_at: nowIso,
+        updated_at: nowIso,
       },
     });
   }
@@ -420,6 +574,13 @@ export async function importChartAccounts(
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `entities/${entityId}/chart_of_accounts`);
     }
+  }
+  if (toWrite.length > 0) {
+    await applyLocalMirrorMutation({
+      uid: ownerId,
+      entityId,
+      upserts: [{ collection: "chart_of_accounts", records: toWrite.map((t) => t.record) }],
+    });
   }
   return toWrite.length;
 }
@@ -491,6 +652,7 @@ export async function saveBankAccount(
     is_active: boolean;
   },
 ): Promise<void> {
+  assertOnlineForWrite("salvar conta bancária");
   const fields = {
     institutionName: clip(input.institution_name, 120),
     name: clip(input.name, 120),
@@ -508,6 +670,7 @@ export async function saveBankAccount(
     updatedAt: serverTimestamp(),
   };
 
+  const nowIso = new Date().toISOString();
   if (id) {
     const path = `entities/${entityId}/bank_accounts/${id}`;
     try {
@@ -515,6 +678,32 @@ export async function saveBankAccount(
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);
     }
+    await applyLocalMirrorMutation({
+      uid: ownerId,
+      entityId,
+      patches: [
+        {
+          collection: "bank_accounts",
+          ids: [id],
+          patch: {
+            institution_name: fields.institutionName,
+            name: fields.name,
+            bank_code: fields.bankCode,
+            branch: fields.branch,
+            account_number: fields.accountNumber,
+            account_type: fields.accountType,
+            currency: fields.currency,
+            ledger_account_id: fields.ledgerAccountId,
+            opening_balance: fields.openingBalance,
+            opening_balance_date: fields.openingBalanceDate,
+            color: fields.color,
+            icon: null,
+            is_active: fields.isActive,
+            updated_at: nowIso,
+          },
+        },
+      ],
+    });
   } else {
     const newId = newDocId("bank");
     const path = `entities/${entityId}/bank_accounts/${newId}`;
@@ -528,6 +717,30 @@ export async function saveBankAccount(
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, path);
     }
+    const record: BankAccountRecord = {
+      id: newId,
+      entity_id: entityId,
+      institution_name: fields.institutionName,
+      name: fields.name,
+      bank_code: fields.bankCode,
+      branch: fields.branch,
+      account_number: fields.accountNumber,
+      account_type: fields.accountType,
+      currency: fields.currency,
+      ledger_account_id: fields.ledgerAccountId,
+      opening_balance: fields.openingBalance,
+      opening_balance_date: fields.openingBalanceDate,
+      is_active: fields.isActive,
+      color: fields.color,
+      icon: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    await applyLocalMirrorMutation({
+      uid: ownerId,
+      entityId,
+      upserts: [{ collection: "bank_accounts", records: [record] }],
+    });
   }
 }
 
@@ -536,6 +749,7 @@ export async function toggleBankAccountActive(
   bankId: string,
   isActive: boolean,
 ): Promise<void> {
+  assertOnlineForWrite("alterar status da conta bancária");
   const path = `entities/${entityId}/bank_accounts/${bankId}`;
   try {
     await updateDoc(doc(db, "entities", entityId, "bank_accounts", bankId), {
@@ -545,6 +759,17 @@ export async function toggleBankAccountActive(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+  await applyLocalMirrorMutation({
+    uid: auth.currentUser?.uid,
+    entityId,
+    patches: [
+      {
+        collection: "bank_accounts",
+        ids: [bankId],
+        patch: { is_active: isActive, updated_at: new Date().toISOString() },
+      },
+    ],
+  });
 }
 
 // ---- Contacts ----
@@ -600,6 +825,7 @@ export async function saveContact(
     is_active: boolean;
   },
 ): Promise<void> {
+  assertOnlineForWrite("salvar contato");
   const fields = {
     legalName: clip(input.legal_name, 160),
     displayName: clipNullable(input.display_name, 160),
@@ -613,6 +839,7 @@ export async function saveContact(
     updatedAt: serverTimestamp(),
   };
 
+  const nowIso = new Date().toISOString();
   if (id) {
     const path = `entities/${entityId}/contacts/${id}`;
     try {
@@ -620,6 +847,28 @@ export async function saveContact(
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);
     }
+    await applyLocalMirrorMutation({
+      uid: ownerId,
+      entityId,
+      patches: [
+        {
+          collection: "contacts",
+          ids: [id],
+          patch: {
+            legal_name: fields.legalName,
+            display_name: fields.displayName,
+            tax_id: fields.taxId,
+            person_type: fields.personType,
+            kind: fields.kind,
+            default_category_id: fields.defaultCategoryId,
+            default_reference: fields.defaultReference,
+            notes: fields.notes,
+            is_active: fields.isActive,
+            updated_at: nowIso,
+          },
+        },
+      ],
+    });
   } else {
     const newId = newDocId("cnt");
     const path = `entities/${entityId}/contacts/${newId}`;
@@ -633,6 +882,26 @@ export async function saveContact(
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, path);
     }
+    const record: ContactRecord = {
+      id: newId,
+      entity_id: entityId,
+      legal_name: fields.legalName,
+      display_name: fields.displayName,
+      tax_id: fields.taxId,
+      person_type: fields.personType,
+      kind: fields.kind,
+      default_category_id: fields.defaultCategoryId,
+      default_reference: fields.defaultReference,
+      notes: fields.notes,
+      is_active: fields.isActive,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    await applyLocalMirrorMutation({
+      uid: ownerId,
+      entityId,
+      upserts: [{ collection: "contacts", records: [record] }],
+    });
   }
 }
 
@@ -641,6 +910,7 @@ export async function toggleContactActive(
   contactId: string,
   isActive: boolean,
 ): Promise<void> {
+  assertOnlineForWrite("alterar status do contato");
   const path = `entities/${entityId}/contacts/${contactId}`;
   try {
     await updateDoc(doc(db, "entities", entityId, "contacts", contactId), {
@@ -650,6 +920,17 @@ export async function toggleContactActive(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+  await applyLocalMirrorMutation({
+    uid: auth.currentUser?.uid,
+    entityId,
+    patches: [
+      {
+        collection: "contacts",
+        ids: [contactId],
+        patch: { is_active: isActive, updated_at: new Date().toISOString() },
+      },
+    ],
+  });
 }
 
 // ---- Financial Categories ----
@@ -691,6 +972,7 @@ export async function saveCategory(
     is_active: boolean;
   },
 ): Promise<string> {
+  assertOnlineForWrite("salvar categoria");
   const fields = {
     name: clip(input.name, 120),
     ledgerAccountId: input.ledger_account_id,
@@ -698,10 +980,27 @@ export async function saveCategory(
     updatedAt: serverTimestamp(),
   };
 
+  const nowIso = new Date().toISOString();
   if (id) {
     const path = `entities/${entityId}/financial_categories/${id}`;
     try {
       await updateDoc(doc(db, "entities", entityId, "financial_categories", id), fields);
+      await applyLocalMirrorMutation({
+        uid: ownerId,
+        entityId,
+        patches: [
+          {
+            collection: "financial_categories",
+            ids: [id],
+            patch: {
+              name: fields.name,
+              ledger_account_id: fields.ledgerAccountId,
+              is_active: fields.isActive,
+              updated_at: nowIso,
+            },
+          },
+        ],
+      });
       return id;
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);
@@ -716,6 +1015,20 @@ export async function saveCategory(
         ...fields,
         createdAt: serverTimestamp(),
       });
+      const record: CategoryRecord = {
+        id: newId,
+        entity_id: entityId,
+        name: fields.name,
+        ledger_account_id: fields.ledgerAccountId,
+        is_active: fields.isActive,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      await applyLocalMirrorMutation({
+        uid: ownerId,
+        entityId,
+        upserts: [{ collection: "financial_categories", records: [record] }],
+      });
       return newId;
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, path);
@@ -728,6 +1041,7 @@ export async function toggleCategoryActive(
   categoryId: string,
   isActive: boolean,
 ): Promise<void> {
+  assertOnlineForWrite("alterar status da categoria");
   const path = `entities/${entityId}/financial_categories/${categoryId}`;
   try {
     await updateDoc(doc(db, "entities", entityId, "financial_categories", categoryId), {
@@ -737,6 +1051,17 @@ export async function toggleCategoryActive(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+  await applyLocalMirrorMutation({
+    uid: auth.currentUser?.uid,
+    entityId,
+    patches: [
+      {
+        collection: "financial_categories",
+        ids: [categoryId],
+        patch: { is_active: isActive, updated_at: new Date().toISOString() },
+      },
+    ],
+  });
 }
 
 // ---- Phase 2: Import Batches & Bank Transactions ----
@@ -855,6 +1180,36 @@ export async function listImportBatches(
   }
 }
 
+function mapBankTransactionDoc(
+  entityId: string,
+  d: { id: string; data: () => Record<string, unknown> },
+): BankTransactionRecord {
+  const data = d.data();
+  return {
+    id: d.id,
+    entity_id: String(data["entityId"] ?? entityId),
+    bank_account_id: String(data["bankAccountId"] ?? ""),
+    batch_id: String(data["batchId"] ?? ""),
+    txn_date: String(data["txnDate"] ?? ""),
+    sequence: Number(data["sequence"] ?? 0),
+    original_description: String(data["originalDescription"] ?? ""),
+    original_history: typeof data["originalHistory"] === "string" ? data["originalHistory"] : null,
+    complement: typeof data["complement"] === "string" ? data["complement"] : null,
+    external_id: typeof data["externalId"] === "string" ? data["externalId"] : null,
+    amount: Number(data["amount"] ?? 0),
+    direction: (data["direction"] === "out" ? "out" : "in") as "in" | "out",
+    bank_balance: typeof data["bankBalance"] === "number" ? data["bankBalance"] : null,
+    currency: String(data["currency"] ?? "BRL"),
+    source_ref: typeof data["sourceRef"] === "string" ? data["sourceRef"] : null,
+    dedupe_hash: String(data["dedupeHash"] ?? ""),
+    processing_status:
+      (data["processingStatus"] as BankTransactionRecord["processing_status"]) ?? "imported",
+    notes: typeof data["notes"] === "string" ? data["notes"] : null,
+    created_at: tsToIso(data["createdAt"]),
+    updated_at: tsToIso(data["updatedAt"]),
+  };
+}
+
 export async function listBankTransactions(
   entityId: string,
   ownerId: string,
@@ -873,34 +1228,196 @@ export async function listBankTransactions(
     const valid = new Set(batches.filter((b) => b.status === "confirmed").map((b) => b.id));
     return snap.docs
       .filter((d) => batch || valid.has(d.get("batchId")))
-      .map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          entity_id: String(data["entityId"] ?? entityId),
-          bank_account_id: String(data["bankAccountId"] ?? ""),
-          batch_id: String(data["batchId"] ?? ""),
-          txn_date: String(data["txnDate"] ?? ""),
-          sequence: Number(data["sequence"] ?? 0),
-          original_description: String(data["originalDescription"] ?? ""),
-          original_history:
-            typeof data["originalHistory"] === "string" ? data["originalHistory"] : null,
-          complement: typeof data["complement"] === "string" ? data["complement"] : null,
-          external_id: typeof data["externalId"] === "string" ? data["externalId"] : null,
-          amount: Number(data["amount"] ?? 0),
-          direction: (data["direction"] === "out" ? "out" : "in") as "in" | "out",
-          bank_balance: typeof data["bankBalance"] === "number" ? data["bankBalance"] : null,
-          currency: String(data["currency"] ?? "BRL"),
-          source_ref: typeof data["sourceRef"] === "string" ? data["sourceRef"] : null,
-          dedupe_hash: String(data["dedupeHash"] ?? ""),
-          processing_status:
-            (data["processingStatus"] as BankTransactionRecord["processing_status"]) ?? "imported",
-          notes: typeof data["notes"] === "string" ? data["notes"] : null,
-          created_at: tsToIso(data["createdAt"]),
-          updated_at: tsToIso(data["updatedAt"]),
-        };
+      .map((d) => mapBankTransactionDoc(entityId, d))
+      .sort((a, b) => b.txn_date.localeCompare(a.txn_date) || b.sequence - a.sequence);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export interface BankTransactionsFilterOptions {
+  bankAccountId?: string | undefined;
+  batchId?: string | undefined;
+  startDate?: string | undefined;
+  endDate?: string | undefined;
+  /** Optional pre-loaded confirmed batch IDs to avoid re-reading import_batches */
+  confirmedBatchIds?: ReadonlySet<string> | undefined;
+}
+
+export async function listBankTransactionsScoped(
+  entityId: string,
+  ownerId: string,
+  options: BankTransactionsFilterOptions = {},
+): Promise<BankTransactionRecord[]> {
+  const path = `entities/${entityId}/bank_transactions`;
+  try {
+    const col = collection(db, "entities", entityId, "bank_transactions");
+    const constraints: QueryConstraint[] = [where("ownerId", "==", ownerId)];
+    if (options.batchId) {
+      constraints.push(where("batchId", "==", options.batchId));
+    } else if (options.bankAccountId) {
+      constraints.push(where("bankAccountId", "==", options.bankAccountId));
+    }
+    if (options.startDate) constraints.push(where("txnDate", ">=", options.startDate));
+    if (options.endDate) constraints.push(where("txnDate", "<=", options.endDate));
+
+    const indexKey = [
+      "bank_transactions:ownerId",
+      options.batchId ? "batchId" : options.bankAccountId ? "bankAccountId" : "",
+      options.startDate || options.endDate ? "txnDate" : "",
+    ]
+      .filter(Boolean)
+      .join("+");
+
+    const validPromise = options.batchId
+      ? Promise.resolve<ReadonlySet<string> | null>(null)
+      : options.confirmedBatchIds
+        ? Promise.resolve(options.confirmedBatchIds)
+        : listImportBatches(entityId, ownerId).then(
+            (batches) => new Set(batches.filter((b) => b.status === "confirmed").map((b) => b.id)),
+          );
+
+    const [{ data: rows }, validBatches] = await Promise.all([
+      runWithIndexFallback(
+        indexKey,
+        async () => {
+          const hasDateRange = Boolean(options.startDate || options.endDate);
+          const snap = await readAll(
+            query(col, ...constraints),
+            hasDateRange ? { field: "txnDate", direction: "desc" } : undefined,
+          );
+          return snap.docs.map((d) => mapBankTransactionDoc(entityId, d));
+        },
+        async () => {
+          const all = await listBankTransactions(entityId, ownerId, options.batchId);
+          return all.filter((t) => {
+            if (options.bankAccountId && t.bank_account_id !== options.bankAccountId) return false;
+            if (options.startDate && t.txn_date < options.startDate) return false;
+            if (options.endDate && t.txn_date > options.endDate) return false;
+            return true;
+          });
+        },
+      ),
+      validPromise,
+    ]);
+
+    return rows
+      .filter((t) => {
+        if (options.bankAccountId && t.bank_account_id !== options.bankAccountId) return false;
+        if (!options.batchId && validBatches && !validBatches.has(t.batch_id)) return false;
+        return true;
       })
       .sort((a, b) => b.txn_date.localeCompare(a.txn_date) || b.sequence - a.sequence);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listBankTransactionsPage(
+  entityId: string,
+  ownerId: string,
+  options: BankTransactionsFilterOptions & {
+    pageSize?: number | undefined;
+    cursor?: FirestoreCursor | null | undefined;
+    includeTotalCount?: boolean | undefined;
+  } = {},
+): Promise<PageResult<BankTransactionRecord>> {
+  const path = `entities/${entityId}/bank_transactions`;
+  const pageSize = Math.max(1, Math.min(200, options.pageSize ?? DEFAULT_PAGE_SIZE));
+  try {
+    const col = collection(db, "entities", entityId, "bank_transactions");
+    const baseConstraints: QueryConstraint[] = [where("ownerId", "==", ownerId)];
+    if (options.batchId) {
+      baseConstraints.push(where("batchId", "==", options.batchId));
+    } else if (options.bankAccountId) {
+      baseConstraints.push(where("bankAccountId", "==", options.bankAccountId));
+    }
+    if (options.startDate) baseConstraints.push(where("txnDate", ">=", options.startDate));
+    if (options.endDate) baseConstraints.push(where("txnDate", "<=", options.endDate));
+
+    const indexKey = [
+      "bank_transactions_page:ownerId",
+      options.batchId ? "batchId" : options.bankAccountId ? "bankAccountId" : "",
+      "txnDate_desc",
+    ]
+      .filter(Boolean)
+      .join("+");
+
+    const validBatches = options.batchId
+      ? null
+      : (options.confirmedBatchIds ??
+        new Set(
+          (await listImportBatches(entityId, ownerId))
+            .filter((b) => b.status === "confirmed")
+            .map((b) => b.id),
+        ));
+
+    const { data, usedFallback } = await runWithIndexFallback<
+      Omit<PageResult<BankTransactionRecord>, "usedFallback">
+    >(
+      indexKey,
+      async () => {
+        const constraints: QueryConstraint[] = [...baseConstraints, orderBy("txnDate", "desc")];
+        if (options.cursor && typeof options.cursor !== "string") {
+          constraints.push(startAfter(options.cursor));
+        }
+        constraints.push(limit(pageSize + 1));
+
+        const [snap, totalCount] = await Promise.all([
+          getDocs(query(col, ...constraints)),
+          options.includeTotalCount
+            ? safeServerCount(query(col, ...baseConstraints), indexKey)
+            : Promise.resolve(null),
+        ]);
+        const hasMore = snap.docs.length > pageSize;
+        const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+        const mapped = pageDocs
+          .map((d) => mapBankTransactionDoc(entityId, d))
+          .filter((t) => {
+            if (options.bankAccountId && t.bank_account_id !== options.bankAccountId) return false;
+            if (!options.batchId && validBatches && !validBatches.has(t.batch_id)) return false;
+            return true;
+          })
+          .sort(
+            (a, b) =>
+              b.txn_date.localeCompare(a.txn_date) ||
+              b.sequence - a.sequence ||
+              b.id.localeCompare(a.id),
+          );
+        return {
+          items: mapped,
+          nextCursor: hasMore ? (pageDocs.at(-1) ?? null) : null,
+          hasMore,
+          totalCount,
+        };
+      },
+      async () => {
+        const all = await listBankTransactionsScoped(entityId, ownerId, {
+          ...options,
+          ...(validBatches ? { confirmedBatchIds: validBatches } : {}),
+        });
+        const startIndex =
+          typeof options.cursor === "string"
+            ? Math.max(0, all.findIndex((t) => t.id === options.cursor) + 1)
+            : 0;
+        const slice = all.slice(startIndex, startIndex + pageSize);
+        const hasMore = startIndex + pageSize < all.length;
+        return {
+          items: slice,
+          nextCursor: hasMore ? (slice.at(-1)?.id ?? null) : null,
+          hasMore,
+          totalCount: all.length,
+        };
+      },
+    );
+
+    return {
+      items: data.items,
+      nextCursor: data.nextCursor,
+      hasMore: data.hasMore,
+      totalCount: data.totalCount,
+      usedFallback,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -944,16 +1461,61 @@ export async function confirmStatementImport(
   ownerId: string,
   input: ConfirmStatementImportInput,
 ): Promise<{ batchId: string; importedCount: number }> {
+  assertOnlineForWrite("importar extrato");
   if (!input.rows.length) throw Error("Selecione movimentos");
   const currency = sanitizeCurrency(input.currency);
+  const sanitizedFileSha = sanitizeHex(input.fileSha256);
+
+  // Upfront closed-period guard — zero writes if any selected movement is in a closed period
+  const periodSnap = await getDoc(controlRef(entityId, "period"));
+  const closedUntil =
+    periodSnap.exists() && typeof periodSnap.get("date") === "string"
+      ? String(periodSnap.get("date")).trim()
+      : "";
+  if (closedUntil) {
+    const closedRows = input.rows.filter((r) => r.txnDate <= closedUntil);
+    if (closedRows.length > 0) {
+      throw Error(
+        `Importação bloqueada: ${closedRows.length} movimento(s) estão em período contábil encerrado (até ${closedUntil}). Desmarque essas linhas ou reabra o período antes de importar.`,
+      );
+    }
+  }
+
   const key = JSON.stringify([
     input.bankAccountId,
-    input.fileSha256,
+    sanitizedFileSha,
     input.rows.map((r) => [r.sequence, r.dedupeHash, r.amount, r.txnDate]),
   ]);
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
   const batchId =
     "imp_" + Array.from(new Uint8Array(hash), (x) => x.toString(16).padStart(2, "0")).join("");
+
+  // Hard duplicate-file lock: block importing the same file SHA-256 twice into the same bank account
+  const existingBatchesSnap = await readAll(
+    query(collection(db, "entities", entityId, "import_batches"), where("ownerId", "==", ownerId)),
+  );
+  for (const bDoc of existingBatchesSnap.docs) {
+    if (bDoc.get("bankAccountId") !== input.bankAccountId) continue;
+    if (bDoc.get("fileSha256") !== sanitizedFileSha) continue;
+    const st = String(bDoc.get("status") ?? "");
+    if (st === "cancelled") continue;
+    if (st === "confirmed") {
+      throw Error(
+        "Este arquivo já foi importado nesta conta bancária. Exclua definitivamente o lote anterior no histórico caso queira importá-lo novamente.",
+      );
+    }
+    if (st === "deleting") {
+      throw Error(
+        "Este arquivo possui um lote com exclusão incompleta nesta conta. Retome e conclua a exclusão no histórico antes de importar novamente.",
+      );
+    }
+    if ((st === "failed" || st === "processing") && bDoc.id !== batchId) {
+      throw Error(
+        "Este arquivo possui uma importação interrompida nesta conta. Reenvie a mesma seleção para retomá-la ou exclua definitivamente o lote anterior no histórico.",
+      );
+    }
+  }
+
   const ref = doc(db, "entities", entityId, "import_batches", batchId);
   await runTransaction(db, async (t) => {
     const existing = await t.get(ref);
@@ -967,7 +1529,7 @@ export async function confirmStatementImport(
         ownerId,
         bankAccountId: input.bankAccountId,
         fileName: clip(input.fileName, 255) || "extrato",
-        fileSha256: sanitizeHex(input.fileSha256),
+        fileSha256: sanitizedFileSha,
         format: input.format,
         parserName: clip(input.parserName, 64) || "manual_table",
         detectedInstitution: clipNullable(input.detectedInstitution, 120),
@@ -1042,6 +1604,62 @@ export async function confirmStatementImport(
     }).catch(() => {});
     throw err;
   }
+  const nowIso = new Date().toISOString();
+  const batchRecord: ImportBatchRecord = {
+    id: batchId,
+    entity_id: entityId,
+    bank_account_id: input.bankAccountId,
+    file_name: clip(input.fileName, 255) || "extrato",
+    file_sha256: sanitizedFileSha,
+    format: input.format,
+    parser_name: clip(input.parserName, 64) || "manual_table",
+    detected_institution: clipNullable(input.detectedInstitution, 120),
+    period_start: clipNullable(input.periodStart, 20),
+    period_end: clipNullable(input.periodEnd, 20),
+    opening_balance: input.openingBalance,
+    closing_balance: input.closingBalance,
+    computed_closing_balance: input.computedClosingBalance,
+    balance_diff: input.balanceDiff,
+    currency,
+    total_rows: Math.max(0, Math.trunc(input.totalRows)),
+    imported_count: input.rows.length,
+    duplicate_count: Math.max(0, Math.trunc(input.duplicateCount)),
+    ignored_count: Math.max(0, Math.trunc(input.ignoredCount)),
+    status: "confirmed",
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+  const txnRecords: BankTransactionRecord[] = input.rows.map((row, index) => ({
+    id: batchId + "_" + index,
+    entity_id: entityId,
+    bank_account_id: input.bankAccountId,
+    batch_id: batchId,
+    txn_date: row.txnDate,
+    sequence: Math.max(0, Math.trunc(row.sequence)),
+    original_description: clip(row.originalDescription, 300) || "Movimento bancário",
+    original_history: clipNullable(row.originalHistory, 200),
+    complement: clipNullable(row.complement, 300),
+    external_id: clipNullable(row.externalId, 120),
+    amount: cents(row.amount) / 100,
+    direction: row.direction,
+    bank_balance: row.bankBalance !== null ? Number(row.bankBalance.toFixed(2)) : null,
+    currency,
+    source_ref: clipNullable(row.sourceRef, 120),
+    dedupe_hash: sanitizeDedupeHash(row.dedupeHash),
+    processing_status: row.processingStatus,
+    notes: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  }));
+  await applyLocalMirrorMutation({
+    uid: ownerId,
+    entityId,
+    upserts: [
+      { collection: "import_batches", records: [batchRecord] },
+      { collection: "bank_transactions", records: txnRecords },
+    ],
+  });
+
   return { batchId, importedCount: input.rows.length };
 }
 
@@ -1053,24 +1671,84 @@ export async function updateBankTransaction(
     notes?: string | null;
   },
 ): Promise<void> {
+  assertOnlineForWrite("atualizar movimento de extrato");
+  if (input.processingStatus === "ignored" || input.processingStatus === "duplicate") {
+    const uid = auth.currentUser?.uid;
+    if (!uid) throw Error("Sessão expirada");
+    await checkLinks(entityId, uid, new Set([txnId]), "ignorar");
+  }
   const path = `entities/${entityId}/bank_transactions/${txnId}`;
   const payload: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
+  const mirrorPatch: Record<string, unknown> = { updated_at: new Date().toISOString() };
   if (input.processingStatus !== undefined) {
     payload["processingStatus"] = input.processingStatus;
+    mirrorPatch["processing_status"] = input.processingStatus;
   }
   if (input.notes !== undefined) {
-    payload["notes"] = clipNullable(input.notes, 500);
+    const clippedNotes = clipNullable(input.notes, 500);
+    payload["notes"] = clippedNotes;
+    mirrorPatch["notes"] = clippedNotes;
   }
   try {
     await updateDoc(doc(db, "entities", entityId, "bank_transactions", txnId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+  await applyLocalMirrorMutation({
+    uid: auth.currentUser?.uid,
+    entityId,
+    patches: [{ collection: "bank_transactions", ids: [txnId], patch: mirrorPatch }],
+  });
 }
 
-async function checkLinks(entityId: string, ownerId: string, ids: Set<string>) {
+async function checkLinks(
+  entityId: string,
+  ownerId: string,
+  ids: Set<string>,
+  action: "excluir" | "ignorar" = "excluir",
+) {
+  if (ids.size <= 30) {
+    const idList = [...ids];
+    const [lockSnaps, ftSnaps] = await Promise.all([
+      Promise.all(idList.map((id) => getDoc(controlRef(entityId, `lock_${id}`)))),
+      Promise.all(
+        idList.map((id) =>
+          getDoc(doc(db, "entities", entityId, "financial_transactions", `ft_${id}`)),
+        ),
+      ),
+    ]);
+    if (lockSnaps.some((s) => s.exists() && Boolean(s.get("data.match")))) {
+      throw Error(
+        action === "ignorar"
+          ? "Este extrato está conciliado. Desconcilie antes de ignorar."
+          : "Desconcilie o extrato antes da exclusão.",
+      );
+    }
+    for (const row of ftSnaps) {
+      if (!row.exists()) continue;
+      if (row.get("reconciliationStatus") === "reconciled")
+        throw Error(
+          action === "ignorar"
+            ? "Desconcilie o movimento antes de ignorar o extrato."
+            : "Desconcilie o movimento antes de excluir.",
+        );
+      if (row.get("accountingStatus") === "posted")
+        throw Error(
+          action === "ignorar"
+            ? "Este extrato já foi contabilizado. Exclua o lançamento em Lançamentos antes de ignorar."
+            : "Exclua o lançamento antes de excluir.",
+        );
+      throw Error(
+        action === "ignorar"
+          ? "Este extrato está vinculado a uma movimentação financeira. Remova o vínculo em Movimentações antes de ignorar."
+          : "Remova primeiro o vínculo em Movimentações financeiras. A classificação será perdida.",
+      );
+    }
+    return;
+  }
+
   const matches = await readAll(
     query(
       collection(db, "entities", entityId, "controls"),
@@ -1087,7 +1765,11 @@ async function checkLinks(entityId: string, ownerId: string, ids: Set<string>) {
           .some((id) => ids.has(id)),
     )
   )
-    throw Error("Desconcilie o extrato antes da exclusão.");
+    throw Error(
+      action === "ignorar"
+        ? "Este extrato está conciliado. Desconcilie antes de ignorar."
+        : "Desconcilie o extrato antes da exclusão.",
+    );
   const links = await readAll(
     query(
       collection(db, "entities", entityId, "financial_transactions"),
@@ -1097,28 +1779,45 @@ async function checkLinks(entityId: string, ownerId: string, ids: Set<string>) {
   for (const row of links.docs) {
     if (!ids.has(row.get("bankTransactionId"))) continue;
     if (row.get("reconciliationStatus") === "reconciled")
-      throw Error("Desconcilie o movimento antes de excluir.");
+      throw Error(
+        action === "ignorar"
+          ? "Desconcilie o movimento antes de ignorar o extrato."
+          : "Desconcilie o movimento antes de excluir.",
+      );
     if (row.get("accountingStatus") === "posted")
-      throw Error("Estorne o lançamento antes de excluir.");
+      throw Error(
+        action === "ignorar"
+          ? "Este extrato já foi contabilizado. Exclua o lançamento em Lançamentos antes de ignorar."
+          : "Exclua o lançamento antes de excluir.",
+      );
     throw Error(
-      "Remova primeiro o vínculo em Movimentações financeiras. A classificação será perdida.",
+      action === "ignorar"
+        ? "Este extrato está vinculado a uma movimentação financeira. Remova o vínculo em Movimentações antes de ignorar."
+        : "Remova primeiro o vínculo em Movimentações financeiras. A classificação será perdida.",
     );
   }
 }
 export async function deleteBankTransaction(entityId: string, txnId: string) {
+  assertOnlineForWrite("excluir movimento de extrato");
   const uid = auth.currentUser?.uid;
   if (!uid) throw Error("Sessão expirada");
-  await checkLinks(entityId, uid, new Set([txnId]));
+  await checkLinks(entityId, uid, new Set([txnId]), "excluir");
   const batch = writeBatch(db);
   batch.delete(doc(db, "entities", entityId, "bank_transactions", txnId));
   audit(batch, entityId, uid, "Exclusão de extrato", { movimento: txnId });
   await batch.commit();
+  await applyLocalMirrorMutation({
+    uid,
+    entityId,
+    deletes: [{ collection: "bank_transactions", ids: [txnId] }],
+  });
 }
 export async function deleteImportBatchWithTransactions(
   entityId: string,
   ownerId: string,
   batchId: string,
 ) {
+  assertOnlineForWrite("excluir lote de importação");
   const linked = await listBankTransactions(entityId, ownerId, batchId);
   await checkLinks(entityId, ownerId, new Set(linked.map((t) => t.id)));
   const ref = doc(db, "entities", entityId, "import_batches", batchId);
@@ -1141,5 +1840,13 @@ export async function deleteImportBatchWithTransactions(
   batch.delete(ref);
   audit(batch, entityId, ownerId, "Exclusão de lote", { lote: batchId });
   await batch.commit();
+  await applyLocalMirrorMutation({
+    uid: ownerId,
+    entityId,
+    deletes: [
+      { collection: "bank_transactions", ids: linked.map((t) => t.id) },
+      { collection: "import_batches", ids: [batchId] },
+    ],
+  });
   return linked.length;
 }

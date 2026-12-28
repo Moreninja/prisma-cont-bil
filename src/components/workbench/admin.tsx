@@ -1,18 +1,39 @@
 import { Access } from "./access";
 import { useState } from "react";
-import { Accounts, field, Grid, record, readAmount, type Props } from "./shared";
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { toast } from "sonner";
+import {
+  ConfirmDialog,
+  field,
+  Grid,
+  money,
+  PromptDialog,
+  record,
+  readAmount,
+  type Props,
+} from "./shared";
 import { saveContact, toggleContactActive } from "@/integrations/firebase/db";
+import { clearCatalogCache } from "@/lib/catalog-cache";
 import { iso, sum } from "@/lib/books";
 import { formatDate } from "@/lib/format";
 import { natureLabel } from "@/lib/accounts";
 import { snapshot, restore, checkArchive, type Archive } from "@/integrations/firebase/archive";
+import { listAuditLogsPage, type Control } from "@/integrations/firebase/controls";
+import { DEFAULT_PAGE_SIZE, type FirestoreCursor } from "@/integrations/firebase/query-utils";
+import { AccountCombobox } from "@/components/account-combobox";
+import { CategoryPicker } from "@/components/category-picker";
+import { TransientAccountBanner } from "./transient-banner";
 
 export function Settings({ x }: Props) {
   const policy = x.byId.get("policy")?.data ?? {};
+  const [policyDrafts, setPolicyDrafts] = useState<Record<string, string>>({});
   const [category, setCategory] = useState("");
+  const [clearingDrafts, setClearingDrafts] = useState<Record<string, string>>({});
   const [account, setAccount] = useState("");
   const a = x.accountById.get(account);
   const param = (key: string) => x.byId.get(key)?.data[account] ?? "";
+  const policyValue = (key: string) => policyDrafts[key] ?? policy[key] ?? "";
+  const clearingValue = category ? (clearingDrafts[category] ?? policy[category] ?? "") : "";
   return (
     <>
       <section>
@@ -25,8 +46,9 @@ export function Settings({ x }: Props) {
       <Access x={x} />
       <section>
         <h2>Contabilização financeira</h2>
+        <TransientAccountBanner x={x} kinds={["payable", "receivable"]} showSettingsLink={false} />
         <form
-          key={category}
+          key={`${category}:${policy["payable"] ?? ""}:${policy["receivable"] ?? ""}`}
           onSubmit={(e) => {
             e.preventDefault();
             const f = new FormData(e.currentTarget);
@@ -56,30 +78,51 @@ export function Settings({ x }: Props) {
           {["payable", "receivable", "transit"].map((key, i) => (
             <label key={key}>
               {["Obrigações a pagar", "Direitos a receber", "Transferências em trânsito"][i]}
-              <select name={key} defaultValue={policy[key] ?? ""}>
-                <option value="">Não definida</option>
-                <Accounts x={x} />
-              </select>
+              <AccountCombobox
+                name={key}
+                accounts={x.analytic}
+                allAccountsOverride={x.accounts}
+                entityContext={{ entityId: x.e, ownerId: x.u, canEdit: x.canEdit }}
+                value={policyValue(key)}
+                onValueChange={(nextId) => setPolicyDrafts((prev) => ({ ...prev, [key]: nextId }))}
+                clearOption={{ value: "", label: "Não definida" }}
+                placeholder="Não definida"
+                size="sm"
+                className="min-w-[240px]"
+              />
             </label>
           ))}
           <label>
             Exceção por categoria
-            <select value={category} onChange={(e) => setCategory(e.target.value)}>
-              <option value="">Padrão</option>
-              {x.categories.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+            <CategoryPicker
+              categories={x.categories}
+              accounts={x.accounts}
+              entityContext={{ entityId: x.e, ownerId: x.u, canEdit: x.canEdit }}
+              value={category}
+              onValueChange={setCategory}
+              clearOption={{ value: "", label: "Padrão" }}
+              placeholder="Padrão"
+              size="sm"
+              className="min-w-[220px]"
+            />
           </label>
           {category && (
             <label>
               Transitória
-              <select defaultValue={policy[category] ?? ""} name="clearing">
-                <option value="">Usar padrão</option>
-                <Accounts x={x} />
-              </select>
+              <AccountCombobox
+                name="clearing"
+                accounts={x.analytic}
+                allAccountsOverride={x.accounts}
+                entityContext={{ entityId: x.e, ownerId: x.u, canEdit: x.canEdit }}
+                value={clearingValue}
+                onValueChange={(nextId) =>
+                  setClearingDrafts((prev) => ({ ...prev, [category]: nextId }))
+                }
+                clearOption={{ value: "", label: "Usar padrão" }}
+                placeholder="Usar padrão"
+                size="sm"
+                className="min-w-[240px]"
+              />
             </label>
           )}
           <button>Gravar parâmetros</button>
@@ -91,10 +134,19 @@ export function Settings({ x }: Props) {
       </section>
       <section>
         <h2>Apresentação e conciliação por conta</h2>
-        <select value={account} onChange={(e) => setAccount(e.target.value)}>
-          <option value="">Escolha uma conta</option>
-          <Accounts x={x} />
-        </select>
+        <div className="max-w-md">
+          <AccountCombobox
+            accounts={x.analytic}
+            allAccountsOverride={x.accounts}
+            entityContext={{ entityId: x.e, ownerId: x.u, canEdit: x.canEdit }}
+            value={account}
+            onValueChange={setAccount}
+            allowCreate={false}
+            clearOption={{ value: "", label: "Escolha uma conta" }}
+            placeholder="Escolha uma conta"
+            size="sm"
+          />
+        </div>
         {a && (
           <form
             key={account}
@@ -147,6 +199,32 @@ export function Settings({ x }: Props) {
           </form>
         )}
       </section>
+      <section>
+        <h2>Resumos mensais de saldo</h2>
+        <p>
+          A Visão Geral e os relatórios usam saldos agregados por conta e mês mantidos
+          automaticamente a cada lançamento ou exclusão, reduzindo drasticamente as leituras no
+          Firestore.
+        </p>
+        <p className="text-xs text-muted-foreground">
+          {x.aggregates?.initialized
+            ? `Sincronizado · ${x.aggregates.byMonth.size} mês(es) resumido(s) · ${x.aggregates.meta?.amount ?? 0} lançamento(s) contabilizado(s)${
+                x.aggregates.meta?.data["syncedAt"]
+                  ? ` · Última atualização: ${new Date(x.aggregates.meta.data["syncedAt"]).toLocaleString("pt-BR")}`
+                  : ""
+              }`
+            : "Ainda não gerado — será criado automaticamente na primeira abertura da Visão Geral ou clicando abaixo."}
+        </p>
+        <div className="tools">
+          <button
+            type="button"
+            disabled={x.rebuildingAggregates || x.busy || !x.canEdit}
+            onClick={() => void x.rebuildAggregates()}
+          >
+            {x.rebuildingAggregates ? "Recalculando resumos…" : "Recalcular resumos"}
+          </button>
+        </div>
+      </section>
     </>
   );
 }
@@ -168,20 +246,7 @@ export function Period({ x }: Props) {
       t.txn_date <= date &&
       !linked.has(t.id),
   );
-  const change = (value: string) => {
-    const reason = prompt(
-      value
-        ? "Justificativa para encerramento até " + formatDate(value)
-        : "Justificativa para reabertura",
-    );
-    if (!reason?.trim()) return;
-    void x.run(() =>
-      x.save(
-        [record("period", reason, value, 0, {}, "period")],
-        (value ? "Encerramento até " + formatDate(value) : "Reabertura") + " · " + reason,
-      ),
-    );
-  };
+  const [pendingPeriodDate, setPendingPeriodDate] = useState<string | null>(null);
   return (
     <section>
       <h2>{until ? "Encerrado até " + formatDate(until) : "Períodos em aberto"}</h2>
@@ -200,24 +265,69 @@ export function Period({ x }: Props) {
             date <= (until ?? "") ||
             !!(pending.length + drafts.length + missing.length)
           }
-          onClick={() => change(date)}
+          onClick={() => setPendingPeriodDate(date)}
         >
           Encerrar até a data
         </button>
-        {until && <button onClick={() => change("")}>Reabrir</button>}
+        {until && <button onClick={() => setPendingPeriodDate("")}>Reabrir</button>}
       </div>
       <p>
         {drafts.length} rascunhos · {pending.length} movimentos pendentes · {missing.length}{" "}
         extratos sem vínculo
       </p>
+      <PromptDialog
+        open={pendingPeriodDate !== null}
+        title={pendingPeriodDate ? "Encerrar período contábil" : "Reabrir período contábil"}
+        description={
+          pendingPeriodDate
+            ? `Todas as alterações e lançamentos com data até ${formatDate(pendingPeriodDate)} serão bloqueados até nova reabertura.`
+            : "A reabertura libera novamente lançamentos e alterações em datas anteriormente encerradas."
+        }
+        label="Justificativa"
+        placeholder="Informe o motivo para registro no histórico"
+        required
+        confirmLabel={pendingPeriodDate ? "Encerrar período" : "Reabrir período"}
+        busy={x.busy}
+        onCancel={() => setPendingPeriodDate(null)}
+        onConfirm={(reason) => {
+          const value = pendingPeriodDate;
+          if (value === null) return;
+          void x
+            .run(
+              () =>
+                x.save(
+                  [record("period", reason, value, 0, {}, "period")],
+                  (value ? "Encerramento até " + formatDate(value) : "Reabertura") + " · " + reason,
+                ),
+              value ? `Período encerrado até ${formatDate(value)}` : "Período reaberto",
+            )
+            .then((status) => {
+              if (status === "done") setPendingPeriodDate(null);
+            });
+        }}
+      />
     </section>
   );
 }
 
 export function Registries({ x }: Props) {
   const [id, set] = useState("");
+  const [contactCatDraft, setContactCatDraft] = useState<{ key: string; value: string } | null>(
+    null,
+  );
+  const [budgetAccount, setBudgetAccount] = useState("");
+  const [pendingBudget, setPendingBudget] = useState<{
+    row: Control;
+    previousAmount: number;
+    form: HTMLFormElement;
+  } | null>(null);
   const edit = x.contacts.find((c) => c.id === id);
+  const contactCatValue =
+    contactCatDraft && contactCatDraft.key === (edit?.id ?? "__new__")
+      ? contactCatDraft.value
+      : (edit?.default_category_id ?? "");
   const budget = x.page === "orcamento";
+  const resultAnalyticAccounts = x.analytic.filter((a) => a.nature === 4);
   const rows = x.items.filter((r) =>
     budget
       ? r.kind === "budget" &&
@@ -234,21 +344,26 @@ export function Registries({ x }: Props) {
             e.preventDefault();
             const form = e.currentTarget,
               f = new FormData(form);
-            void x.run(async () => {
-              await saveContact(x.e, x.u, id || null, {
-                legal_name: field(f, "name"),
-                tax_id: field(f, "tax") || null,
-                kind: field(f, "kind"),
-                person_type: field(f, "type"),
-                default_category_id: field(f, "category") || null,
-                display_name: edit?.display_name ?? null,
-                default_reference: edit?.default_reference ?? null,
-                notes: edit?.notes ?? null,
-                is_active: true,
-              });
-              form.reset();
-              set("");
-            });
+            void x.run(
+              async () => {
+                await saveContact(x.e, x.u, id || null, {
+                  legal_name: field(f, "name"),
+                  tax_id: field(f, "tax") || null,
+                  kind: field(f, "kind"),
+                  person_type: field(f, "type"),
+                  default_category_id: field(f, "category") || null,
+                  display_name: edit?.display_name ?? null,
+                  default_reference: edit?.default_reference ?? null,
+                  notes: edit?.notes ?? null,
+                  is_active: true,
+                });
+                clearCatalogCache(x.u, x.e, "contacts");
+                form.reset();
+                set("");
+              },
+              "Contato salvo",
+              { invalidate: [["contacts", x.e, x.u]] },
+            );
           }}
         >
           <label>
@@ -276,14 +391,20 @@ export function Registries({ x }: Props) {
           </label>
           <label>
             Categoria padrão
-            <select name="category" defaultValue={edit?.default_category_id ?? ""}>
-              <option value="">Sem categoria</option>
-              {x.categories.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name}
-                </option>
-              ))}
-            </select>
+            <CategoryPicker
+              name="category"
+              categories={x.categories}
+              accounts={x.accounts}
+              entityContext={{ entityId: x.e, ownerId: x.u, canEdit: x.canEdit }}
+              value={contactCatValue}
+              onValueChange={(nextId) =>
+                setContactCatDraft({ key: edit?.id ?? "__new__", value: nextId })
+              }
+              clearOption={{ value: "", label: "Sem categoria" }}
+              placeholder="Sem categoria"
+              size="sm"
+              className="min-w-[220px]"
+            />
           </label>
           <button>{edit ? "Atualizar" : "Cadastrar"}</button>
         </form>
@@ -301,7 +422,16 @@ export function Registries({ x }: Props) {
               <>
                 <button onClick={() => set(c.id)}>Editar</button>
                 <button
-                  onClick={() => void x.run(() => toggleContactActive(x.e, c.id, !c.is_active))}
+                  onClick={() =>
+                    void x.run(
+                      async () => {
+                        await toggleContactActive(x.e, c.id, !c.is_active);
+                        clearCatalogCache(x.u, x.e, "contacts");
+                      },
+                      c.is_active ? "Contato inativado" : "Contato ativado",
+                      { invalidate: [["contacts", x.e, x.u]] },
+                    )
+                  }
                 >
                   {c.is_active ? "Inativar" : "Ativar"}
                 </button>
@@ -318,7 +448,7 @@ export function Registries({ x }: Props) {
           e.preventDefault();
           const form = e.currentTarget,
             f = new FormData(form);
-          void x.run(async () => {
+          try {
             const account = field(f, "account"),
               date = field(f, "month") + "-01";
             const row = budget
@@ -331,10 +461,21 @@ export function Registries({ x }: Props) {
                   "budget_" + date + "_" + account,
                 )
               : record("center", field(f, "name"));
-            if (x.byId.has(row.id) && !confirm("Atualizar valor do orçamento?")) return;
-            await x.save([row], budget ? "Orçamento" : "Centro de custo");
-            form.reset();
-          });
+            const existingRow = x.byId.get(row.id);
+            if (existingRow) {
+              setPendingBudget({ row, previousAmount: existingRow.amount, form });
+              return;
+            }
+            void x
+              .run(async () => {
+                await x.save([row], budget ? "Orçamento" : "Centro de custo");
+              })
+              .then((status) => {
+                if (status === "done") form.reset();
+              });
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : "Confira os dados informados");
+          }
         }}
       >
         {budget ? (
@@ -345,15 +486,17 @@ export function Registries({ x }: Props) {
             </label>
             <label>
               Conta
-              <select name="account" required>
-                {x.analytic
-                  .filter((a) => a.nature === 4)
-                  .map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.code} · {a.description}
-                    </option>
-                  ))}
-              </select>
+              <AccountCombobox
+                name="account"
+                accounts={resultAnalyticAccounts}
+                allAccountsOverride={x.accounts}
+                entityContext={{ entityId: x.e, ownerId: x.u, canEdit: x.canEdit }}
+                value={budgetAccount || (resultAnalyticAccounts[0]?.id ?? "")}
+                onValueChange={setBudgetAccount}
+                placeholder="Selecione a conta de resultado..."
+                size="sm"
+                className="min-w-[260px]"
+              />
             </label>
             <label>
               Valor (+ receita / − despesa)
@@ -387,35 +530,103 @@ export function Registries({ x }: Props) {
           return [r.date.slice(0, 7), r.name, r.amount, value, value - r.amount];
         })}
       />
+      <ConfirmDialog
+        open={pendingBudget !== null}
+        title="Substituir valor do orçamento"
+        description={
+          pendingBudget
+            ? `Já existe orçamento para "${pendingBudget.row.name}" em ${pendingBudget.row.date.slice(0, 7)} no valor de ${money(pendingBudget.previousAmount)}. Deseja atualizar para ${money(pendingBudget.row.amount)}?`
+            : ""
+        }
+        confirmLabel="Atualizar orçamento"
+        busy={x.busy}
+        onCancel={() => setPendingBudget(null)}
+        onConfirm={() => {
+          const item = pendingBudget;
+          if (!item) return;
+          void x
+            .run(async () => {
+              await x.save([item.row], "Orçamento");
+            }, "Orçamento atualizado")
+            .then((status) => {
+              if (status === "done") {
+                item.form.reset();
+                setPendingBudget(null);
+              }
+            });
+        }}
+      />
     </>
   );
 }
 export function History({ x }: Props) {
-  const logs = x.items
-    .filter((r) => r.kind === "log")
-    .map((r) => [r.updated ?? "", r.name, r.data["usuario"] ?? "", JSON.stringify(r.data)]);
-  const origins = [
-    ...x.entries,
-    ...x.financial,
-    ...x.accounts,
-    ...x.transactions,
-    ...x.categories,
-    ...x.banks,
-    ...x.contacts,
-  ].map((r) => [r.updated_at, "Última versão", x.u, r.id]);
+  const logsQuery = useInfiniteQuery({
+    queryKey: ["audit-logs-page", x.e, x.u, x.start, x.end, DEFAULT_PAGE_SIZE],
+    enabled: Boolean(x.e) && Boolean(x.u),
+    initialPageParam: null as FirestoreCursor | null,
+    queryFn: ({ pageParam }: { pageParam: FirestoreCursor | null }) =>
+      listAuditLogsPage(x.e, x.u, {
+        startDate: x.start,
+        endDate: x.end,
+        pageSize: DEFAULT_PAGE_SIZE,
+        cursor: pageParam,
+      }),
+    getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.nextCursor : undefined),
+  });
+
+  if (logsQuery.isPending) {
+    return (
+      <p role="status" className="text-muted-foreground">
+        Carregando histórico de auditoria…
+      </p>
+    );
+  }
+  if (logsQuery.isError) {
+    return (
+      <div role="alert" className="space-y-2 rounded-xl border border-destructive/30 p-4">
+        <p>Não foi possível carregar o histórico: {logsQuery.error.message}</p>
+        <button type="button" onClick={() => void logsQuery.refetch()}>
+          Tentar novamente
+        </button>
+      </div>
+    );
+  }
+
+  const allLogs = logsQuery.data.pages.flatMap((p) => p.items);
+
   return (
-    <Grid
-      headers={["Momento", "Ação", "Usuário / titular", "Detalhes"]}
-      rows={[...logs, ...origins]
-        .filter((r) => x.within((r[0] ?? "").slice(0, 10)))
-        .sort((a, b) => b[0]!.localeCompare(a[0]!))
-        .map(([date, ...r]) => [new Date(date!).toLocaleString("pt-BR"), ...r])}
-    />
+    <div className="space-y-3">
+      <Grid
+        headers={["Momento", "Ação", "Usuário / titular", "Detalhes"]}
+        rows={allLogs.map((r) => [
+          r.updated ? new Date(r.updated).toLocaleString("pt-BR") : formatDate(r.date),
+          r.name,
+          r.data["usuario"] ?? "",
+          JSON.stringify(r.data),
+        ])}
+      />
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <span>{allLogs.length} registro(s) de auditoria carregado(s) no período.</span>
+        {logsQuery.hasNextPage && (
+          <button
+            type="button"
+            disabled={logsQuery.isFetchingNextPage}
+            onClick={() => void logsQuery.fetchNextPage()}
+          >
+            {logsQuery.isFetchingNextPage
+              ? "Carregando mais…"
+              : `Carregar mais (${DEFAULT_PAGE_SIZE})`}
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 
 export function Backup({ x }: Props) {
   const [file, set] = useState<Archive | null>(null);
+  const [fileError, setFileError] = useState("");
+  const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
   const download = async () => {
     const archive = await snapshot(x.e, x.entity.name, x.u);
     checkArchive(archive, x.u);
@@ -448,35 +659,61 @@ export function Backup({ x }: Props) {
           accept=".json"
           onChange={async (e) => {
             set(null);
+            setFileError("");
             const f = e.target.files?.[0];
             if (!f) return;
             try {
               const data = JSON.parse(await f.text());
               checkArchive(data, x.u);
               set(data);
-            } catch {
-              alert("Arquivo inválido ou de outro titular.");
+            } catch (err) {
+              const msg =
+                err instanceof Error ? err.message : "Arquivo inválido ou de outro titular.";
+              setFileError(msg);
+              toast.error(msg);
             }
           }}
         />
+        {fileError && (
+          <p role="alert" className="text-destructive">
+            {fileError}
+          </p>
+        )}
         {file && (
           <p>
             {file.name} · {file.collections.journal_entries.length} lançamentos ·{" "}
             {file.collections.bank_transactions.length} movimentos
           </p>
         )}
-        <button
-          disabled={!file || x.busy}
-          onClick={() => {
-            if (file && confirm("Criar uma entidade independente com estes dados?"))
-              void x.run(async () => {
-                await restore(file, x.u);
-                set(null);
-              }, "Cópia restaurada. Confira o seletor de entidades.");
-          }}
-        >
+        <button disabled={!file || x.busy} onClick={() => setConfirmRestoreOpen(true)}>
           Restaurar cópia
         </button>
+        <ConfirmDialog
+          open={confirmRestoreOpen && file !== null}
+          title="Restaurar cópia em nova entidade"
+          description={
+            file
+              ? `Será criada uma nova entidade independente com ${file.collections.journal_entries.length} lançamentos e ${file.collections.bank_transactions.length} movimentos de "${file.name}". Os dados da entidade atual não serão alterados.`
+              : ""
+          }
+          confirmLabel="Restaurar cópia"
+          busy={x.busy}
+          onCancel={() => setConfirmRestoreOpen(false)}
+          onConfirm={() => {
+            const target = file;
+            if (!target) return;
+            void x
+              .run(async () => {
+                await restore(target, x.u);
+              }, "Cópia restaurada. Confira o seletor de entidades.")
+              .then((status) => {
+                if (status === "done") {
+                  set(null);
+                  setConfirmRestoreOpen(false);
+                }
+              });
+          }}
+        />
       </section>
     </>
   );

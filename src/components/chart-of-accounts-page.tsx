@@ -2,10 +2,14 @@ import { Link } from "@tanstack/react-router";
 import { useMemo, useState, type FormEvent } from "react";
 import { useEntity } from "@/hooks/use-entity";
 import { useAccounts, keys } from "@/hooks/use-cadastros";
+import { clearCatalogCache } from "@/lib/catalog-cache";
+import { patchCatalogItemFields, removeCatalogItem } from "@/lib/query-cache-patch";
 import {
   validateNewAccount,
   suggestNextChildCode,
   buildTree,
+  findInconsistentNatureAccounts,
+  findStructuralChartAnomalies,
   natureLabel,
   TYPE_LABEL,
   codeSegments,
@@ -27,6 +31,9 @@ import {
   type Decision,
 } from "@/lib/chart-import";
 import { friendlyError } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import { SYNTHETIC_TABLE_ROW_CLASS, SYNTHETIC_TREE_ROW_CLASS } from "@/lib/account-styles";
+import { QueryErrorState } from "@/components/query-error-state";
 import {
   createChartAccount,
   deleteChartAccount,
@@ -34,6 +41,7 @@ import {
   listChartAccounts,
   toggleChartAccountActive,
   updateChartAccount,
+  updateChartAccountsNature,
 } from "@/integrations/firebase/db";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -64,7 +72,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { ChevronRight, CirclePlus, MoreHorizontal, Pencil, Search } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronRight,
+  CirclePlus,
+  MoreHorizontal,
+  Pencil,
+  Search,
+} from "lucide-react";
+import { ConfirmDialog } from "@/components/workbench/confirm-dialog";
 
 interface AccountRow {
   id: string;
@@ -110,7 +126,7 @@ const emptyForm: FormState = {
 export function ChartOfAccountsPage() {
   const { user, entity, canEdit } = useEntity();
   const queryClient = useQueryClient();
-  const { data: accounts = [], isLoading } = useAccounts(entity.id);
+  const { data: accounts = [], isLoading, isError, error, refetch } = useAccounts(entity.id);
 
   const [search, setSearch] = useState("");
   const [natureFilter, setNatureFilter] = useState("all");
@@ -119,9 +135,15 @@ export function ChartOfAccountsPage() {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [form, setForm] = useState<FormState | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmFixNatureOpen, setConfirmFixNatureOpen] = useState(false);
 
   const byCode = useMemo(() => new Map(accounts.map((a) => [a.code, a])), [accounts]);
   const tree = useMemo(() => buildTree(accounts as AccountRow[]), [accounts]);
+  const inconsistentNatureAccounts = useMemo(
+    () => findInconsistentNatureAccounts(accounts),
+    [accounts],
+  );
+  const structuralAnomalies = useMemo(() => findStructuralChartAnomalies(accounts), [accounts]);
 
   const matches = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -229,7 +251,11 @@ export function ChartOfAccountsPage() {
         currency: form.currency || null,
       },
       parentInfo
-        ? { code: parentInfo.code, accountType: parentInfo.account_type as AccountType }
+        ? {
+            code: parentInfo.code,
+            accountType: parentInfo.account_type as AccountType,
+            nature: parentInfo.nature,
+          }
         : null,
       new Set(accounts.filter((a) => a.id !== form.id).map((a) => a.code)),
     );
@@ -241,14 +267,30 @@ export function ChartOfAccountsPage() {
     const trimmedCode = form.code.trim();
     try {
       if (form.id) {
+        const nextCurrency = form.accountType === "analytic" ? form.currency.toUpperCase() : null;
         await updateChartAccount(entity.id, form.id, {
           code: trimmedCode,
           short_code: form.shortCode.trim() || null,
           description: form.description.trim(),
           account_type: form.accountType,
-          currency: form.accountType === "analytic" ? form.currency.toUpperCase() : null,
+          currency: nextCurrency,
           is_active: form.isActive,
         });
+        patchCatalogItemFields<AccountRow>(
+          queryClient,
+          keys.accounts(entity.id),
+          form.id,
+          {
+            code: trimmedCode,
+            short_code: form.shortCode.trim() || null,
+            description: form.description.trim(),
+            account_type: form.accountType,
+            currency: nextCurrency,
+            is_active: form.isActive,
+          },
+          (x1, x2) => compareCodes(x1.code, x2.code),
+          { uid: user.uid, entityId: entity.id, kind: "accounts" },
+        );
       } else {
         await createChartAccount(entity.id, user.uid, {
           code: trimmedCode,
@@ -260,10 +302,11 @@ export function ChartOfAccountsPage() {
           parent_id: form.parentId,
           is_active: form.isActive,
         });
+        clearCatalogCache(user.uid, entity.id, "accounts");
+        void queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
       }
       toast.success(form.id ? "Conta atualizada." : "Conta criada.");
       setForm(null);
-      void queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
     } catch (error) {
       toast.error(friendlyError(error));
     } finally {
@@ -274,8 +317,15 @@ export function ChartOfAccountsPage() {
   const toggleActive = async (a: AccountRow) => {
     try {
       await toggleChartAccountActive(entity.id, a.id, !a.is_active);
+      patchCatalogItemFields<AccountRow>(
+        queryClient,
+        keys.accounts(entity.id),
+        a.id,
+        { is_active: !a.is_active },
+        undefined,
+        { uid: user.uid, entityId: entity.id, kind: "accounts" },
+      );
       toast.success(a.is_active ? "Conta inativada." : "Conta reativada.");
-      void queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
     } catch (error) {
       toast.error(friendlyError(error));
     }
@@ -284,8 +334,12 @@ export function ChartOfAccountsPage() {
   const remove = async (a: AccountRow) => {
     try {
       await deleteChartAccount(entity.id, user.uid, a.id);
+      removeCatalogItem<AccountRow>(queryClient, keys.accounts(entity.id), a.id, {
+        uid: user.uid,
+        entityId: entity.id,
+        kind: "accounts",
+      });
       toast.success("Conta excluída.");
-      void queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
     } catch (error) {
       toast.error(friendlyError(error, "Não foi possível excluir. A conta pode estar em uso."));
     }
@@ -299,7 +353,11 @@ export function ChartOfAccountsPage() {
       return (
         <div key={a.id}>
           <div
-            className="group flex items-center gap-1 rounded-md px-2 py-1.5 text-sm transition-colors hover:bg-accent"
+            data-account-type={a.account_type}
+            className={cn(
+              "group flex items-center gap-1 rounded-md px-2 py-1.5 text-sm transition-colors",
+              a.account_type === "synthetic" ? SYNTHETIC_TREE_ROW_CLASS : "hover:bg-accent",
+            )}
             style={{ paddingLeft: `${node.depth * 20 + 8}px` }}
           >
             <button
@@ -320,8 +378,12 @@ export function ChartOfAccountsPage() {
             <span className="w-36 shrink-0 font-mono text-xs">
               {a.code} {a.short_code && "(" + a.short_code + ")"}
             </span>
-            <Link to="/razao" search={{ account: a.id }} className="text-xs underline">
-              Razão
+            <Link
+              to="/balancete"
+              search={{ account: a.id }}
+              className="text-xs text-primary/80 underline-offset-4 hover:text-primary hover:underline"
+            >
+              Movimentos
             </Link>
             <span
               className={`flex-1 truncate ${a.is_active ? "" : "text-muted-foreground line-through"}`}
@@ -371,10 +433,12 @@ export function ChartOfAccountsPage() {
   const parentCandidate = form ? (accounts.find((a) => a.id === form.parentId) ?? null) : null;
 
   return (
-    <div className="mx-auto max-w-6xl">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold">Plano de Contas</h1>
+    <div className="mx-auto max-w-6xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-foreground">
+            Plano de Contas
+          </h1>
           <p className="text-sm text-muted-foreground">{accounts.length} contas cadastradas</p>
         </div>
         {canEdit && (
@@ -386,6 +450,122 @@ export function ChartOfAccountsPage() {
           </div>
         )}
       </div>
+
+      {inconsistentNatureAccounts.length > 0 && (
+        <div
+          role="status"
+          className="mt-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 text-sm space-y-2"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div>
+                <p className="font-medium">
+                  Diagnóstico: {inconsistentNatureAccounts.length} conta(s) com natureza divergente
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Nenhuma conta foi alterada automaticamente. Confira abaixo o código, a natureza
+                  atual e a natureza esperada antes de confirmar qualquer ajuste.
+                </p>
+              </div>
+            </div>
+            {canEdit && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => setConfirmFixNatureOpen(true)}
+              >
+                Corrigir natureza ({inconsistentNatureAccounts.length} conta
+                {inconsistentNatureAccounts.length === 1 ? "" : "s"})
+              </Button>
+            )}
+          </div>
+          <ul className="space-y-1 pl-6 text-xs text-muted-foreground list-disc">
+            {inconsistentNatureAccounts.map((item) => (
+              <li key={item.account.id}>
+                <span className="font-mono font-medium text-foreground">{item.account.code}</span> ·{" "}
+                {item.account.description} — atual:{" "}
+                <strong className="text-foreground">{natureLabel(item.currentNature)}</strong>,
+                esperada:{" "}
+                <strong className="text-foreground">{natureLabel(item.expectedNature)}</strong> (
+                {item.reason})
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {structuralAnomalies.length > 0 && (
+        <div
+          role="status"
+          className="mt-3 rounded-lg border border-sky-500/40 bg-sky-500/10 p-3.5 text-sm space-y-2"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-sky-600 dark:text-sky-400" />
+            <div>
+              <p className="font-medium">
+                Alerta estrutural: {structuralAnomalies.length} agrupamento(s) de Resultado para
+                revisão manual
+              </p>
+              <p className="text-xs text-muted-foreground">
+                A natureza contábil (Resultado) está correta, mas há subcontas de despesa sob um
+                grupo de receita (ou vice-versa). Nenhuma conta é movida automaticamente; avalie
+                reorganizar manualmente para manter a DRE e o filtro de categorias fiéis.
+              </p>
+            </div>
+          </div>
+          <ul className="space-y-1 pl-6 text-xs text-muted-foreground list-disc">
+            {structuralAnomalies.map((item) => (
+              <li key={item.account.id}>
+                <span className="font-mono font-medium text-foreground">{item.account.code}</span> ·{" "}
+                {item.account.description} (sob{" "}
+                <span className="font-mono text-foreground">{item.parent.code}</span>{" "}
+                {item.parent.description}) — {item.recommendation}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={confirmFixNatureOpen}
+        title={`Corrigir natureza de ${inconsistentNatureAccounts.length} conta(s)?`}
+        description={`Esta ação atualizará exclusivamente a natureza das ${inconsistentNatureAccounts.length} conta(s) listada(s) no diagnóstico (${inconsistentNatureAccounts
+          .slice(0, 5)
+          .map(
+            (i) =>
+              `${i.account.code}: ${natureLabel(i.currentNature)} → ${natureLabel(i.expectedNature)}`,
+          )
+          .join(
+            "; ",
+          )}${inconsistentNatureAccounts.length > 5 ? "…" : ""}). Nenhuma outra conta do plano será alterada.`}
+        confirmLabel={`Confirmar correção (${inconsistentNatureAccounts.length})`}
+        busy={busy}
+        onCancel={() => setConfirmFixNatureOpen(false)}
+        onConfirm={() => {
+          const targets = inconsistentNatureAccounts.map((i) => ({
+            accountId: i.account.id,
+            nature: i.expectedNature,
+          }));
+          if (targets.length === 0) {
+            setConfirmFixNatureOpen(false);
+            return;
+          }
+          setBusy(true);
+          void updateChartAccountsNature(entity.id, targets)
+            .then(async (count) => {
+              await queryClient.invalidateQueries({ queryKey: keys.accounts(entity.id) });
+              toast.success(`Natureza atualizada em ${count} conta(s).`);
+              setConfirmFixNatureOpen(false);
+            })
+            .catch((err) => {
+              toast.error(friendlyError(err, "Erro ao corrigir natureza das contas"));
+            })
+            .finally(() => setBusy(false));
+        }}
+      />
 
       <div className="mt-4 flex flex-wrap items-center gap-2">
         <div className="relative">
@@ -436,6 +616,13 @@ export function ChartOfAccountsPage() {
         <CardContent className="p-2">
           {isLoading ? (
             <p className="p-6 text-center text-sm text-muted-foreground">Carregando…</p>
+          ) : isError ? (
+            <QueryErrorState
+              error={error}
+              title="Não foi possível carregar o plano de contas"
+              onRetry={() => void refetch()}
+              className="m-2"
+            />
           ) : visibleTree.length === 0 ? (
             <p className="p-6 text-center text-sm text-muted-foreground">
               Nenhuma conta encontrada. Importe seu plano de contas ou cadastre a primeira conta
@@ -619,6 +806,7 @@ function ChartImport({ entity }: { entity: string }) {
     [rows, issues, decisions, existingCodes],
   );
   const [updateExisting, setUpdate] = useState(false);
+  const [pendingUpdateMatches, setPendingUpdateMatches] = useState<AccountRow[] | null>(null);
   const blockingLeft = resolved.pending.length > 0;
 
   const onFile = async (file: File) => {
@@ -638,29 +826,23 @@ function ChartImport({ entity }: { entity: string }) {
     }
   };
 
-  const confirm = async () => {
+  const executeImport = async (matchesToUpdate: AccountRow[]) => {
     setBusy(true);
     try {
-      if (updateExisting) {
-        const found = await listChartAccounts(entity, user.uid);
-        const matches = found.filter((a) =>
-          rows.some(
-            (r) => r.code === a.code && r.description.trim() && r.description !== a.description,
-          ),
-        );
-        if (
-          matches.length &&
-          window.confirm("Atualizar a descrição de " + matches.length + " contas existentes?")
-        ) {
-          for (const a of matches)
-            await updateChartAccount(entity, a.id, {
-              ...a,
-              description: rows.find((r) => r.code === a.code)!.description,
-            });
+      for (const a of matchesToUpdate) {
+        const nextDesc = rows.find((r) => r.code === a.code)?.description;
+        if (nextDesc) {
+          await updateChartAccount(entity, a.id, {
+            ...a,
+            description: nextDesc,
+          });
         }
       }
       const count = await importChartAccounts(entity, user.uid, resolved.accounts);
-      toast.success(`${count} contas importadas.`);
+      const updatedSuffix =
+        matchesToUpdate.length > 0 ? ` e ${matchesToUpdate.length} descrições atualizadas` : "";
+      toast.success(`${count} contas importadas${updatedSuffix}.`);
+      setPendingUpdateMatches(null);
       setOpen(false);
       void queryClient.invalidateQueries({ queryKey: keys.accounts(entity) });
     } catch (error) {
@@ -670,152 +852,212 @@ function ChartImport({ entity }: { entity: string }) {
     }
   };
 
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(v) => {
-        setOpen(v);
-        if (!v) {
-          setGrid(null);
-          setDecisions({});
+  const confirm = async () => {
+    if (updateExisting) {
+      setBusy(true);
+      try {
+        const found = await listChartAccounts(entity, user.uid);
+        const matches = found.filter((a) =>
+          rows.some(
+            (r) => r.code === a.code && r.description.trim() && r.description !== a.description,
+          ),
+        );
+        if (matches.length > 0) {
+          setBusy(false);
+          setPendingUpdateMatches(matches);
+          return;
         }
-      }}
-    >
-      <Button variant="outline" onClick={() => setOpen(true)}>
-        Importar arquivo
-      </Button>
-      <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-2xl">
-        <DialogHeader>
-          <label>
-            <input
-              type="checkbox"
-              checked={updateExisting}
-              onChange={(e) => setUpdate(e.target.checked)}
-            />{" "}
-            Atualizar descrições existentes por código
-          </label>
-          <DialogTitle>Importar plano de contas</DialogTitle>
-          <DialogDescription>
-            PDF, CSV, XLS ou XLSX. Nada é gravado antes da sua confirmação na revisão.
-          </DialogDescription>
-        </DialogHeader>
-        {!grid ? (
-          <Input
-            type="file"
-            accept=".pdf,.csv,.txt,.xls,.xlsx"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void onFile(f);
-            }}
-          />
-        ) : (
-          <div className="grid gap-4">
-            {notes.map((n) => (
-              <p key={n} className="text-xs text-muted-foreground">
-                {n}
-              </p>
-            ))}
-            <div className="grid gap-2">
-              <div className="flex items-center justify-between">
-                <Label>Mapeamento de colunas</Label>
-                <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <input
-                    type="checkbox"
-                    checked={hasHeader}
-                    onChange={(e) => setHasHeader(e.target.checked)}
-                  />{" "}
-                  primeira linha é título
-                </label>
-              </div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {CHART_FIELDS.map((f) => (
-                  <div key={f.key} className="grid gap-1">
-                    <Label className="text-xs text-muted-foreground">
-                      {f.label}
-                      {f.required && " *"}
-                    </Label>
-                    <Select
-                      value={String(mapping[f.key] ?? "")}
-                      onValueChange={(v) => setMapping({ ...mapping, [f.key]: Number(v) })}
-                    >
-                      <SelectTrigger className="h-8">
-                        <SelectValue placeholder="—" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {grid[0]?.map((_, c) => (
-                          <SelectItem key={c} value={String(c)}>
-                            {grid[0]?.[c] || `Coluna ${c + 1}`}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div>
-              <Label className="mb-1.5 block">Prévia — {rows.length} linha(s)</Label>
-              <div className="max-h-40 overflow-auto rounded-md border text-xs">
-                <table className="w-full">
-                  <tbody>
-                    {rows.slice(0, 50).map((r, i) => (
-                      <tr key={i} className="border-b last:border-0">
-                        <td className="px-2 py-1 font-mono">{r.code}</td>
-                        <td className="px-2 py-1">{r.description}</td>
-                        <td className="px-2 py-1">{r.type}</td>
-                        <td className="px-2 py-1">{r.nature}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-            {issues.length > 0 && (
-              <div>
-                <Label className="mb-1.5 block">
-                  Revisão — {issues.length} ponto(s) encontrado(s)
-                </Label>
-                <div className="max-h-64 space-y-2 overflow-auto">
-                  {issues.map((issue) => (
-                    <div key={issue.id} className="rounded-md border p-2 text-xs">
-                      <p>{issue.message}</p>
-                      {issue.options.length > 0 && (
-                        <div className="mt-1.5 flex gap-1.5">
-                          {issue.options.map((opt) => (
-                            <button
-                              key={opt}
-                              className={`rounded border px-2 py-0.5 ${decisions[issue.id] === opt ? "bg-primary text-primary-foreground" : "hover:bg-accent"}`}
-                              onClick={() => setDecisions({ ...decisions, [issue.id]: opt })}
-                            >
-                              {opt === "keep"
-                                ? "Manter como está"
-                                : opt === "suggest"
-                                  ? `Usar ${issue.suggested}`
-                                  : "Deixar de fora"}
-                            </button>
+      } catch (error) {
+        setBusy(false);
+        toast.error(friendlyError(error));
+        return;
+      }
+    }
+    await executeImport([]);
+  };
+
+  return (
+    <>
+      <Dialog
+        open={open}
+        onOpenChange={(v) => {
+          setOpen(v);
+          if (!v) {
+            setGrid(null);
+            setDecisions({});
+            setPendingUpdateMatches(null);
+          }
+        }}
+      >
+        <Button variant="outline" onClick={() => setOpen(true)}>
+          Importar arquivo
+        </Button>
+        <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-2xl">
+          <DialogHeader>
+            <label>
+              <input
+                type="checkbox"
+                checked={updateExisting}
+                onChange={(e) => setUpdate(e.target.checked)}
+              />{" "}
+              Atualizar descrições existentes por código
+            </label>
+            <DialogTitle>Importar plano de contas</DialogTitle>
+            <DialogDescription>
+              PDF, CSV, XLS ou XLSX. Nada é gravado antes da sua confirmação na revisão.
+            </DialogDescription>
+          </DialogHeader>
+          {!grid ? (
+            <Input
+              type="file"
+              accept=".pdf,.csv,.txt,.xls,.xlsx"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void onFile(f);
+              }}
+            />
+          ) : (
+            <div className="grid gap-4">
+              {notes.map((n) => (
+                <p key={n} className="text-xs text-muted-foreground">
+                  {n}
+                </p>
+              ))}
+              <div className="grid gap-2">
+                <div className="flex items-center justify-between">
+                  <Label>Mapeamento de colunas</Label>
+                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={hasHeader}
+                      onChange={(e) => setHasHeader(e.target.checked)}
+                    />{" "}
+                    primeira linha é título
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {CHART_FIELDS.map((f) => (
+                    <div key={f.key} className="grid gap-1">
+                      <Label className="text-xs text-muted-foreground">
+                        {f.label}
+                        {f.required && " *"}
+                      </Label>
+                      <Select
+                        value={String(mapping[f.key] ?? "")}
+                        onValueChange={(v) => setMapping({ ...mapping, [f.key]: Number(v) })}
+                      >
+                        <SelectTrigger className="h-8">
+                          <SelectValue placeholder="—" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {grid[0]?.map((_, c) => (
+                            <SelectItem key={c} value={String(c)}>
+                              {grid[0]?.[c] || `Coluna ${c + 1}`}
+                            </SelectItem>
                           ))}
-                        </div>
-                      )}
+                        </SelectContent>
+                      </Select>
                     </div>
                   ))}
                 </div>
               </div>
-            )}
-            {skippedSummary(resolved)}
-            <Button
-              disabled={blockingLeft || busy || (!updateExisting && resolved.accounts.length === 0)}
-              onClick={() => void confirm()}
-            >
-              {busy
-                ? "Importando…"
-                : blockingLeft
-                  ? `Decida os ${resolved.pending.length} ponto(s) pendentes`
-                  : `Importar ${resolved.accounts.length} contas`}
-            </Button>
-          </div>
-        )}
-      </DialogContent>
-    </Dialog>
+              <div>
+                <Label className="mb-1.5 block">Prévia — {rows.length} linha(s)</Label>
+                <div className="max-h-40 overflow-auto rounded-md border text-xs">
+                  <table className="w-full">
+                    <tbody>
+                      {rows.slice(0, 50).map((r, i) => {
+                        const normalizedType = r.type
+                          .trim()
+                          .normalize("NFD")
+                          .replace(/[\u0300-\u036f]/g, "")
+                          .toUpperCase();
+                        const isSyntheticPreview =
+                          normalizedType === "S" || normalizedType.startsWith("SINT");
+                        return (
+                          <tr
+                            key={i}
+                            data-synthetic-row={isSyntheticPreview ? "true" : undefined}
+                            className={cn(
+                              "border-b last:border-0",
+                              isSyntheticPreview && SYNTHETIC_TABLE_ROW_CLASS,
+                            )}
+                          >
+                            <td className="px-2 py-1 font-mono">{r.code}</td>
+                            <td className="px-2 py-1">{r.description}</td>
+                            <td className="px-2 py-1">{r.type}</td>
+                            <td className="px-2 py-1">{r.nature}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              {issues.length > 0 && (
+                <div>
+                  <Label className="mb-1.5 block">
+                    Revisão — {issues.length} ponto(s) encontrado(s)
+                  </Label>
+                  <div className="max-h-64 space-y-2 overflow-auto">
+                    {issues.map((issue) => (
+                      <div key={issue.id} className="rounded-md border p-2 text-xs">
+                        <p>{issue.message}</p>
+                        {issue.options.length > 0 && (
+                          <div className="mt-1.5 flex gap-1.5">
+                            {issue.options.map((opt) => (
+                              <button
+                                key={opt}
+                                className={`rounded border px-2 py-0.5 ${decisions[issue.id] === opt ? "bg-primary text-primary-foreground" : "hover:bg-accent"}`}
+                                onClick={() => setDecisions({ ...decisions, [issue.id]: opt })}
+                              >
+                                {opt === "keep"
+                                  ? "Manter como está"
+                                  : opt === "suggest"
+                                    ? `Usar ${issue.suggested}`
+                                    : "Deixar de fora"}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {skippedSummary(resolved)}
+              <Button
+                disabled={
+                  blockingLeft || busy || (!updateExisting && resolved.accounts.length === 0)
+                }
+                onClick={() => void confirm()}
+              >
+                {busy
+                  ? "Importando…"
+                  : blockingLeft
+                    ? `Decida os ${resolved.pending.length} ponto(s) pendentes`
+                    : `Importar ${resolved.accounts.length} contas`}
+              </Button>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+      <ConfirmDialog
+        open={pendingUpdateMatches !== null}
+        title="Atualizar descrições de contas existentes"
+        description={
+          pendingUpdateMatches
+            ? `Foram encontradas ${pendingUpdateMatches.length} contas já cadastradas com descrição diferente na planilha. Deseja atualizar a descrição dessas contas e importar as demais novas?`
+            : ""
+        }
+        confirmLabel="Atualizar e importar"
+        busy={busy}
+        onCancel={() => setPendingUpdateMatches(null)}
+        onConfirm={() => {
+          if (pendingUpdateMatches) void executeImport(pendingUpdateMatches);
+        }}
+      />
+    </>
   );
 }
 
