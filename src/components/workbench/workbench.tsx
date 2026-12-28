@@ -55,9 +55,14 @@ export function Workbench(props: Page) {
 function Screen({ page, title }: Page) {
   const x = useBooks(page);
   const isReconciliation = page === "conciliacao";
-  const range = !["configuracoes", "backup", "centros", "periodos", "saldos-abertura"].includes(
-    page,
-  );
+  const range = ![
+    "configuracoes",
+    "backup",
+    "centros",
+    "periodos",
+    "saldos-abertura",
+    "patrimonial",
+  ].includes(page);
   const invalid =
     x.book.invalid.length || x.book.rows.some((r) => !x.accountById.has(r.account_id));
   const foreign =
@@ -141,7 +146,11 @@ function Screen({ page, title }: Page) {
             : "Existem lançamentos sem partidas completas ou com contas ausentes. Confira os Lançamentos antes de emitir relatórios."}
         </p>
       ) : (
-        <Content key={x.start + x.end} x={x} title={title} />
+        <Content
+          key={page === "patrimonial" ? "patrimonial" : x.start + x.end}
+          x={x}
+          title={title}
+        />
       )}
     </div>
   );

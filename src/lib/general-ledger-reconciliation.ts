@@ -4,16 +4,18 @@ import type {
   JournalEntryRecord,
 } from "@/integrations/firebase/accounting-db";
 import type { Control } from "@/integrations/firebase/controls";
-import { compareCodes, natureLabel } from "@/lib/accounts";
+import { compareCodes } from "@/lib/accounts";
 import { compileSearchQuery, matchesSearchQuery } from "@/lib/amount-search";
-import { isValidIsoDate, ledger as buildLedger, sum } from "@/lib/books";
+import { filterReversedPairs, isValidIsoDate, ledger as buildLedger } from "@/lib/books";
 import { formatDate, formatDecimal } from "@/lib/format";
 import {
   ACCOUNT_MATCH_KIND,
   INTERNAL_LOCK_KIND,
   parseInternalMatchGroups,
+  suggestExactOneToOneInternalMatches,
+  type InternalLedgerItem,
+  type InternalMatchSuggestion,
 } from "@/lib/internal-reconciliation";
-import type { TrialBalanceRow } from "@/lib/monthly-aggregates";
 
 export interface GeneralReconciliationSelection {
   start: string;
@@ -27,10 +29,9 @@ export interface GeneralReconciliationValidation {
 }
 
 export type GeneralReconciliationLineStatus = "internal" | "bank" | "pending";
-export type GeneralReconciliationStatusFilter =
-  "all" | "pending" | "reconciled" | "internal" | "bank";
+export type GeneralReconciliationStatusFilter = "all" | "reconciled" | "pending";
 
-export interface GeneralLedgerRow {
+export interface GeneralReconciliationRow {
   lineId: string;
   entryId: string;
   accountId: string;
@@ -42,52 +43,40 @@ export interface GeneralLedgerRow {
   creditCents: number;
   side: "D" | "C";
   amountCents: number;
-  /** Cumulative debit-minus-credit integer cents after this movement (positive = D, negative = C). */
-  runningBalanceCents: number;
   reconciliationStatus: GeneralReconciliationLineStatus;
   internalMatchGroupId: string | null;
   bankMatchControlId: string | null;
-  entryOrigin: JournalEntryRecord["origin"];
-  entryStatus: JournalEntryRecord["status"];
+  isClosedPeriod: boolean;
+  /** True only for open-period pending items eligible for same-account D×C matching (excludes bank-reconciled 4A). */
+  canSelectForInternalMatch: boolean;
   createdAt: string;
   lineNo: number;
 }
 
-export interface GeneralLedgerAccountSection {
-  account: AccountRecord;
-  natureName: string;
-  /** Signed integer cents (debit - credit) prior to period start (including opening entries on start). */
-  openingCents: number;
-  periodDebitCents: number;
-  periodCreditCents: number;
-  /** Signed integer cents (openingCents + periodDebitCents - periodCreditCents). */
-  closingCents: number;
-  rows: GeneralLedgerRow[];
-  isZeroAccount: boolean;
-  reconciledInternalCount: number;
-  reconciledBankCount: number;
-  pendingCount: number;
+export interface GeneralReconciliationCutCounts {
+  all: number;
+  reconciled: number;
+  pending: number;
 }
 
-export interface BuiltGeneralLedgerView {
+export interface GeneralReconciliationCut {
+  account: AccountRecord;
+  rows: GeneralReconciliationRow[];
+  counts: GeneralReconciliationCutCounts;
+}
+
+export interface BuiltGeneralReconciliationView {
   selectedAccount: AccountRecord | null;
   isSynthetic: boolean;
-  sections: GeneralLedgerAccountSection[];
-  allSectionsCount: number;
-  hiddenZeroCount: number;
-}
-
-/**
- * Formats integer cents (debit - credit) in absolute value + explicit D/C indicator (1A).
- * Example: 125000 -> "1.250,00 D", -32000 -> "320,00 C", 0 -> "0,00".
- */
-export function formatDcCents(valueCents: number): string {
-  if (!valueCents) return "0,00";
-  return `${formatDecimal(Math.abs(valueCents) / 100)} ${valueCents > 0 ? "D" : "C"}`;
+  cuts: GeneralReconciliationCut[];
+  totalDescendantAnalytics: number;
+  emptyAnalyticCount: number;
+  totals: GeneralReconciliationCutCounts;
 }
 
 /**
  * Formats a single movement amount with explicit D or C marker.
+ * Example: (400000, "D") -> "4.000,00 D", (400000, "C") -> "4.000,00 C".
  */
 export function formatMovementDcCents(amountCents: number, side: "D" | "C"): string {
   return `${formatDecimal(Math.abs(amountCents) / 100)} ${side}`;
@@ -180,6 +169,8 @@ function parseCsvIds(raw: string | undefined): string[] {
  * Collects active reconciliation maps by `lineId` from operational controls:
  * - Internal D×C reconciliation (`account_match` / `internal_lock`)
  * - Bank reconciliation (`match` / `lock`)
+ *
+ * Also consumed by `src/lib/journal-batch-edit.ts`.
  */
 export function buildLineReconciliationStatusMaps(controls: readonly Control[]): {
   internalMatchByLineId: Map<string, string>;
@@ -224,7 +215,7 @@ export function buildLineReconciliationStatusMaps(controls: readonly Control[]):
 }
 
 /**
- * Formats Descrição C/P (2A): counterpart account(s) of a journal entry from the perspective of `accountId`.
+ * Formats Descrição C/P: counterpart account(s) of a journal entry from the perspective of `accountId`.
  */
 function buildCounterpartDescriptionForLine(params: {
   accountId: string;
@@ -252,33 +243,34 @@ function buildCounterpartDescriptionForLine(params: {
 }
 
 /**
- * Builds independent ledger-style sections per analytic account for Conciliação Geral:
- * - 1A: integer-cent running balance D/C starting from SALDO ANTERIOR
- * - 2A: Histórico = entry.description (+ distinct line.memo); Descrição C/P = counterpart account(s)
- * - 3A: synthetic selection splits into separate analytic sections, hiding zero accounts unless toggled
- * - 4A: differentiates Conciliado (D×C), Conciliado (Bancária), and Pendente
+ * Builds reconciliation-only chronological cuts per analytic account for Conciliação Geral:
+ * - Zero balances (no opening balance, no running balance, no balance totalizers).
+ * - Single chronological ascending list per analytic cut (3A): `date ASC -> createdAt ASC -> entryId ASC -> lineNo ASC`.
+ * - Synthetic account selection (2A): includes ONLY analytic children with >= 1 eligible movement in `[start, end]`,
+ *   reporting `emptyAnalyticCount` separately for a subtle notice.
+ * - Strict reconciliation eligibility: posted entries inside `[start, end]`, excluding draft/reversed/reversal/opening/closing
+ *   and reversed pairs (`filterReversedPairs`).
+ * - Bank-reconciled items (`4A`) are flagged `"bank"` and non-selectable (`canSelectForInternalMatch: false`).
  */
-export function buildGeneralLedgerSections(params: {
+export function buildGeneralReconciliationCuts(params: {
   selectedAccountId: string;
   accounts: readonly AccountRecord[];
-  trialRows: readonly TrialBalanceRow[];
   periodEntries: readonly JournalEntryRecord[];
   periodLines: readonly JournalEntryLineRecord[];
   controls: readonly Control[];
   start: string;
   end: string;
-  includeZeroAccounts?: boolean | undefined;
-}): BuiltGeneralLedgerView {
+  closedUntil: string;
+}): BuiltGeneralReconciliationView {
   const {
     selectedAccountId,
     accounts,
-    trialRows,
     periodEntries,
     periodLines,
     controls,
     start,
     end,
-    includeZeroAccounts = false,
+    closedUntil,
   } = params;
 
   const accountById = new Map(accounts.map((a) => [a.id, a]));
@@ -287,20 +279,19 @@ export function buildGeneralLedgerSections(params: {
     return {
       selectedAccount: null,
       isSynthetic: false,
-      sections: [],
-      allSectionsCount: 0,
-      hiddenZeroCount: 0,
+      cuts: [],
+      totalDescendantAnalytics: 0,
+      emptyAnalyticCount: 0,
+      totals: { all: 0, reconciled: 0, pending: 0 },
     };
   }
 
   const isSynthetic = selectedAccount.account_type === "synthetic";
   const analytics = resolveDescendantAnalyticAccounts(selectedAccount.id, accounts);
   const analyticIdSet = new Set(analytics.map((a) => a.id));
-  const trialByAccountId = new Map(trialRows.map((r) => [r.account.id, r]));
 
   const { internalMatchByLineId, bankMatchByLineId } = buildLineReconciliationStatusMaps(controls);
 
-  // Group all raw period lines by entry_id to compute Descrição C/P accurately
   const rawLinesByEntryId = new Map<string, JournalEntryLineRecord[]>();
   for (const line of periodLines) {
     const list = rawLinesByEntryId.get(line.entry_id) ?? [];
@@ -309,24 +300,34 @@ export function buildGeneralLedgerSections(params: {
   }
 
   const builtLedger = buildLedger([...periodEntries], [...periodLines]);
+  const activeRows = filterReversedPairs(builtLedger.rows);
 
-  // Partition posted/reversed period movements by analytic account (excluding opening on start, which belongs to SALDO ANTERIOR)
-  const linesByAccountId = new Map<string, typeof builtLedger.rows>();
-  for (const row of builtLedger.rows) {
+  const linesByAccountId = new Map<string, typeof activeRows>();
+  const seenLineIds = new Set<string>();
+
+  for (const row of activeRows) {
     if (!analyticIdSet.has(row.account_id)) continue;
     if (row.date < start || row.date > end) continue;
-    if (row.entry.origin === "opening" && row.date === start) continue;
+    if (row.entry.status !== "posted") continue;
+    if (
+      row.entry.origin === "reversal" ||
+      row.entry.origin === "opening" ||
+      row.entry.origin === "closing"
+    ) {
+      continue;
+    }
+    if (row.debit <= 0 && row.credit <= 0) continue;
+    if (seenLineIds.has(row.id)) continue;
+    seenLineIds.add(row.id);
+
     const list = linesByAccountId.get(row.account_id) ?? [];
     list.push(row);
     linesByAccountId.set(row.account_id, list);
   }
 
-  const allSections: GeneralLedgerAccountSection[] = analytics.map((acc) => {
-    const trialRow = trialByAccountId.get(acc.id);
-    const openingCents = trialRow ? trialRow.opening : 0;
-
-    // Deterministic order: date ASC -> created_at ASC -> entry_id ASC -> line_no ASC
-    const accountRows = [...(linesByAccountId.get(acc.id) ?? [])].sort(
+  const allCuts: GeneralReconciliationCut[] = analytics.map((acc) => {
+    // 3A — Strict ascending chronological order
+    const accountLines = [...(linesByAccountId.get(acc.id) ?? [])].sort(
       (a, b) =>
         a.date.localeCompare(b.date) ||
         (a.entry.created_at ?? "").localeCompare(b.entry.created_at ?? "") ||
@@ -334,13 +335,10 @@ export function buildGeneralLedgerSections(params: {
         a.line_no - b.line_no,
     );
 
-    let running = openingCents;
-    let reconciledInternalCount = 0;
-    let reconciledBankCount = 0;
+    let reconciledCount = 0;
     let pendingCount = 0;
 
-    const ledgerRows: GeneralLedgerRow[] = accountRows.map((line) => {
-      running += line.debit - line.credit;
+    const rows: GeneralReconciliationRow[] = accountLines.map((line) => {
       const side: "D" | "C" = line.debit > 0 ? "D" : "C";
       const amountCents = line.debit > 0 ? line.debit : line.credit;
       const internalMatchGroupId = internalMatchByLineId.get(line.id) ?? null;
@@ -351,9 +349,11 @@ export function buildGeneralLedgerSections(params: {
           ? "bank"
           : "pending";
 
-      if (reconciliationStatus === "internal") reconciledInternalCount += 1;
-      else if (reconciliationStatus === "bank") reconciledBankCount += 1;
-      else pendingCount += 1;
+      if (reconciliationStatus === "pending") pendingCount += 1;
+      else reconciledCount += 1;
+
+      const isClosedPeriod = Boolean(closedUntil && line.date <= closedUntil);
+      const canSelectForInternalMatch = reconciliationStatus === "pending" && !isClosedPeriod;
 
       const entryDesc = (line.entry.description ?? "").trim();
       const rawMemo = (line.memo ?? "").trim();
@@ -376,91 +376,146 @@ export function buildGeneralLedgerSections(params: {
         creditCents: line.credit,
         side,
         amountCents,
-        runningBalanceCents: running,
         reconciliationStatus,
         internalMatchGroupId,
         bankMatchControlId,
-        entryOrigin: line.entry.origin,
-        entryStatus: line.entry.status,
+        isClosedPeriod,
+        canSelectForInternalMatch,
         createdAt: line.entry.created_at ?? "",
         lineNo: line.line_no,
       };
     });
 
-    const periodDebitCents = sum(ledgerRows, (r) => r.debitCents);
-    const periodCreditCents = sum(ledgerRows, (r) => r.creditCents);
-    const closingCents = openingCents + periodDebitCents - periodCreditCents;
-    const isZeroAccount = openingCents === 0 && ledgerRows.length === 0;
-
     return {
       account: acc,
-      natureName: natureLabel(acc.nature),
-      openingCents,
-      periodDebitCents,
-      periodCreditCents,
-      closingCents,
-      rows: ledgerRows,
-      isZeroAccount,
-      reconciledInternalCount,
-      reconciledBankCount,
-      pendingCount,
+      rows,
+      counts: {
+        all: rows.length,
+        reconciled: reconciledCount,
+        pending: pendingCount,
+      },
     };
   });
 
-  if (!isSynthetic || includeZeroAccounts) {
-    return {
-      selectedAccount,
-      isSynthetic,
-      sections: allSections,
-      allSectionsCount: allSections.length,
-      hiddenZeroCount: 0,
-    };
-  }
+  // 2A — For synthetic accounts, show ONLY analytic cuts that have >= 1 movement in the period
+  const visibleCuts = isSynthetic ? allCuts.filter((cut) => cut.rows.length > 0) : allCuts;
+  const emptyAnalyticCount = isSynthetic ? allCuts.length - visibleCuts.length : 0;
 
-  const visibleSections = allSections.filter((s) => !s.isZeroAccount);
+  const totals = visibleCuts.reduce<GeneralReconciliationCutCounts>(
+    (acc, cut) => ({
+      all: acc.all + cut.counts.all,
+      reconciled: acc.reconciled + cut.counts.reconciled,
+      pending: acc.pending + cut.counts.pending,
+    }),
+    { all: 0, reconciled: 0, pending: 0 },
+  );
+
   return {
     selectedAccount,
     isSynthetic,
-    sections: visibleSections,
-    allSectionsCount: allSections.length,
-    hiddenZeroCount: allSections.length - visibleSections.length,
+    cuts: visibleCuts,
+    totalDescendantAnalytics: analytics.length,
+    emptyAnalyticCount,
+    totals,
   };
 }
 
 /**
- * Filters ledger rows using the existing exact monetary search (1A) and reconciliation status filter,
- * preserving each row's true running balance calculated over the full period.
+ * Filters rows strictly in memory over the loaded snapshot:
+ * - "all" (Todos): all rows in the cut
+ * - "reconciled" (Só conciliados): internal D×C AND read-only bank-reconciled (4A)
+ * - "pending" (Só não conciliados): pending rows only
+ * - Plus exact monetary/text search (1A)
  */
-export function filterGeneralLedgerRows(
-  rows: readonly GeneralLedgerRow[],
-  search: string,
+export function filterGeneralReconciliationRows(
+  rows: readonly GeneralReconciliationRow[],
   statusFilter: GeneralReconciliationStatusFilter,
-): GeneralLedgerRow[] {
+  search = "",
+): GeneralReconciliationRow[] {
   const compiled = compileSearchQuery(search);
   return rows.filter((row) => {
-    if (statusFilter === "pending" && row.reconciliationStatus !== "pending") return false;
     if (statusFilter === "reconciled" && row.reconciliationStatus === "pending") return false;
-    if (statusFilter === "internal" && row.reconciliationStatus !== "internal") return false;
-    if (statusFilter === "bank" && row.reconciliationStatus !== "bank") return false;
+    if (statusFilter === "pending" && row.reconciliationStatus !== "pending") return false;
 
     if (!compiled.raw) return true;
     const statusLabel =
       row.reconciliationStatus === "internal"
-        ? "conciliado dxc interna"
+        ? "conciliado dxc"
         : row.reconciliationStatus === "bank"
           ? "conciliado bancaria"
-          : "pendente";
+          : "pendente nao conciliado";
 
     return matchesSearchQuery(compiled, {
       text: `${formatDate(row.date)} ${row.date} ${row.history} ${row.memo ?? ""} ${row.counterpartDescription} ${statusLabel}`,
       debitCents: row.debitCents > 0 ? [row.debitCents] : [],
       creditCents: row.creditCents > 0 ? [row.creditCents] : [],
-      signedCents: [row.runningBalanceCents],
     });
   });
 }
 
-// ---- Scoped selection persistence (4A — zero Firestore cost) ----
+/**
+ * Converts a reconciliation row into an `InternalLedgerItem` for validation / atomic Firestore matching.
+ */
+export function rowToInternalLedgerItem(row: GeneralReconciliationRow): InternalLedgerItem {
+  return {
+    id: row.lineId,
+    entryId: row.entryId,
+    accountId: row.accountId,
+    date: row.date,
+    side: row.side === "D" ? "debit" : "credit",
+    amountCents: row.amountCents,
+    description: row.history,
+    memo: row.memo,
+    counterpartLabel: row.counterpartDescription,
+  };
+}
+
+/**
+ * Guarantees filter coherence: removes any checked line ID that is no longer visible
+ * or no longer selectable for internal matching (so hidden items can never be matched).
+ */
+export function pruneSelectedIdsToVisibleRows(
+  selectedIds: readonly string[],
+  visibleRows: readonly GeneralReconciliationRow[],
+): string[] {
+  if (selectedIds.length === 0) return [];
+  const selectableVisible = new Set(
+    visibleRows.filter((r) => r.canSelectForInternalMatch).map((r) => r.lineId),
+  );
+  const next = selectedIds.filter((id) => selectableVisible.has(id));
+  return next.length === selectedIds.length ? [...selectedIds] : next;
+}
+
+/**
+ * Computes deterministic 1:1 SAME-DAY exact-value suggestions ONLY from currently visible
+ * open-period pending rows within a single analytic cut.
+ */
+export function buildSameDaySuggestionsForVisibleRows(params: {
+  visibleRows: readonly GeneralReconciliationRow[];
+  closedUntil: string;
+}): InternalMatchSuggestion[] {
+  const { visibleRows, closedUntil } = params;
+  const debits: InternalLedgerItem[] = [];
+  const credits: InternalLedgerItem[] = [];
+
+  for (const row of visibleRows) {
+    if (!row.canSelectForInternalMatch) continue;
+    const item = rowToInternalLedgerItem(row);
+    if (item.side === "debit") debits.push(item);
+    else credits.push(item);
+  }
+
+  if (debits.length === 0 || credits.length === 0) return [];
+
+  return suggestExactOneToOneInternalMatches({
+    debits,
+    credits,
+    closedUntil,
+    sameDayOnly: true,
+  });
+}
+
+// ---- Scoped selection persistence (zero Firestore cost, decoupled from global period) ----
 
 function selectionStorageKey(uid: string, entityId: string): string {
   return `prisma:patrimonial:selection:v1:${uid}:${entityId}`;

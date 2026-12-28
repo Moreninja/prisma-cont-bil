@@ -351,14 +351,16 @@ function daysBetweenIso(a: string, b: string): number {
 /**
  * Generates deterministic 1:1 exact-value suggestions (debit === credit, tolerance R$ 0,00)
  * within the same account, preferring closest dates and never reusing any line.
+ * When `sameDayOnly` is true, only pairs with identical date (`d.date === c.date`) are suggested.
  * Items in a closed period (`date <= closedUntil`) are skipped so suggestions are always actionable.
  */
 export function suggestExactOneToOneInternalMatches(params: {
   debits: readonly InternalLedgerItem[];
   credits: readonly InternalLedgerItem[];
   closedUntil: string;
+  sameDayOnly?: boolean | undefined;
 }): InternalMatchSuggestion[] {
-  const { debits, credits, closedUntil } = params;
+  const { debits, credits, closedUntil, sameDayOnly = false } = params;
 
   const openDebits = debits.filter((d) => !closedUntil || d.date > closedUntil);
   const openCredits = credits.filter((c) => !closedUntil || c.date > closedUntil);
@@ -368,11 +370,12 @@ export function suggestExactOneToOneInternalMatches(params: {
     for (const c of openCredits) {
       if (d.amountCents !== c.amountCents) continue;
       if (d.id === c.id) continue;
+      if (sameDayOnly && d.date !== c.date) continue;
       candidates.push({
         debit: d,
         credit: c,
         amountCents: d.amountCents,
-        daysDiff: daysBetweenIso(d.date, c.date),
+        daysDiff: sameDayOnly ? 0 : daysBetweenIso(d.date, c.date),
       });
     }
   }

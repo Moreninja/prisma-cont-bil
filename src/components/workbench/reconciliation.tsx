@@ -128,179 +128,104 @@ import {
 } from "./reconciliation-dialogs";
 import { Grid, money, record, type Props } from "./shared";
 import { OnDemandAccountJournal } from "./reports";
-import { InternalReconciliationPanel } from "./internal-reconciliation-panel";
 import { GeneralLedgerReconciliation } from "./general-ledger-reconciliation";
 
 export function Review({ x }: Props) {
   const [account, setAccount] = useState("");
-  const isGeneralReconciliation = x.page === "patrimonial";
-  const [reviewTab, setReviewTab] = useState<"ledger" | "internal" | "balances">(() =>
-    x.page === "patrimonial" ? "ledger" : "balances",
-  );
-  const [internalAccountId, setInternalAccountId] = useState("");
+
+  if (x.page === "patrimonial") {
+    return <GeneralLedgerReconciliation x={x} />;
+  }
 
   const rows = x.trial.filter(
     (r) =>
       r.account.account_type === "analytic" &&
       (x.byId.get("checks")?.data[r.account.id] ||
         (r.account.nature === 4 ? "Resultado" : r.account.nature <= 3 ? "Patrimonial" : "")) ===
-        (x.page === "resultado" ? "Resultado" : "Patrimonial"),
+        "Resultado",
   );
-  const allAnalyticTrialRows = x.trial.filter((r) => r.account.account_type === "analytic");
   const selected = rows.find((r) => r.account.id === account);
   const key = (id: string) => "rev_" + id + "_" + x.end.slice(0, 7);
 
   return (
     <>
-      {isGeneralReconciliation && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-border/70 pb-3">
-          <button
-            type="button"
-            onClick={() => setReviewTab("ledger")}
-            className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors ${
-              reviewTab === "ledger"
-                ? "border-primary bg-primary text-primary-foreground"
-                : "border-border bg-card text-foreground hover:bg-muted"
-            }`}
-          >
-            Razão por conta
-          </button>
-          <button
-            type="button"
-            onClick={() => setReviewTab("internal")}
-            className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors ${
-              reviewTab === "internal"
-                ? "border-primary bg-primary text-primary-foreground"
-                : "border-border bg-card text-foreground hover:bg-muted"
-            }`}
-          >
-            Conciliação interna (Débito × Crédito)
-          </button>
-          <button
-            type="button"
-            onClick={() => setReviewTab("balances")}
-            className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors ${
-              reviewTab === "balances"
-                ? "border-primary bg-primary text-primary-foreground"
-                : "border-border bg-card text-foreground hover:bg-muted"
-            }`}
-          >
-            Conferência de saldos
-          </button>
-        </div>
-      )}
-
-      {isGeneralReconciliation && reviewTab === "ledger" ? (
-        <GeneralLedgerReconciliation
-          x={x}
-          onOpenInternalReconciliation={(accountId) => {
-            setInternalAccountId(accountId);
-            setReviewTab("internal");
-          }}
-          onOpenBalanceCheck={(accountId) => {
-            setAccount(accountId);
-            setReviewTab("balances");
-          }}
-        />
-      ) : isGeneralReconciliation && reviewTab === "internal" ? (
-        <InternalReconciliationPanel
-          x={x}
-          accountRows={allAnalyticTrialRows}
-          selectedAccountId={internalAccountId}
-          onSelectAccountId={setInternalAccountId}
-        />
-      ) : (
-        <>
-          <p>Confira a composição de cada saldo e registre o valor documentado no fechamento.</p>
-          <Grid
-            headers={[
-              "Conta",
-              "Descrição",
-              "Débito",
-              "Crédito",
-              "Contábil",
-              "Documento",
-              "Diferença",
-              "Observação",
-            ]}
-            rows={rows.map((r) => {
-              const check = x.byId.get(key(r.account.id));
-              const v = x.page === "resultado" ? r.debit - r.credit : r.balance;
-              return [
-                r.account.code,
-                r.account.description,
-                r.debit,
-                r.credit,
-                v,
-                check?.amount ?? null,
-                check ? v - check.amount : "Pendente",
-                check?.name ?? "",
-              ];
-            })}
-            action={(i) => (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button type="button" onClick={() => setAccount(rows[i]!.account.id)}>
-                  Conferir
-                </button>
-                {isGeneralReconciliation && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setInternalAccountId(rows[i]!.account.id);
-                      setReviewTab("internal");
-                    }}
-                  >
-                    Conciliar D×C
-                  </button>
-                )}
-              </div>
-            )}
-          />
-          {selected && (
-            <section>
-              <h2>{selected.account.description}</h2>
-              <OnDemandAccountJournal x={x} selected={selected} />
-              <form
-                key={account}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const f = new FormData(e.currentTarget);
-                  void x.run(() =>
-                    x.save(
-                      [
-                        record(
-                          "review",
-                          String(f.get("note")),
-                          x.end,
-                          cents(Number(f.get("value"))),
-                          {},
-                          key(account),
-                        ),
-                      ],
-                      "Conferência",
+      <p>Confira a composição de cada saldo e registre o valor documentado no fechamento.</p>
+      <Grid
+        headers={[
+          "Conta",
+          "Descrição",
+          "Débito",
+          "Crédito",
+          "Contábil",
+          "Documento",
+          "Diferença",
+          "Observação",
+        ]}
+        rows={rows.map((r) => {
+          const check = x.byId.get(key(r.account.id));
+          const v = r.debit - r.credit;
+          return [
+            r.account.code,
+            r.account.description,
+            r.debit,
+            r.credit,
+            v,
+            check?.amount ?? null,
+            check ? v - check.amount : "Pendente",
+            check?.name ?? "",
+          ];
+        })}
+        action={(i) => (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button type="button" onClick={() => setAccount(rows[i]!.account.id)}>
+              Conferir
+            </button>
+          </div>
+        )}
+      />
+      {selected && (
+        <section>
+          <h2>{selected.account.description}</h2>
+          <OnDemandAccountJournal x={x} selected={selected} />
+          <form
+            key={account}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const f = new FormData(e.currentTarget);
+              void x.run(() =>
+                x.save(
+                  [
+                    record(
+                      "review",
+                      String(f.get("note")),
+                      x.end,
+                      cents(Number(f.get("value"))),
+                      {},
+                      key(account),
                     ),
-                  );
-                }}
-              >
-                <label>
-                  Documento (+ D / − C)
-                  <input
-                    required
-                    type="number"
-                    step=".01"
-                    name="value"
-                    defaultValue={(x.byId.get(key(account))?.amount ?? 0) / 100}
-                  />
-                </label>
-                <label>
-                  Composição e pendências
-                  <input name="note" required defaultValue={x.byId.get(key(account))?.name} />
-                </label>
-                <button>Registrar</button>
-              </form>
-            </section>
-          )}
-        </>
+                  ],
+                  "Conferência",
+                ),
+              );
+            }}
+          >
+            <label>
+              Documento (+ D / − C)
+              <input
+                required
+                type="number"
+                step=".01"
+                name="value"
+                defaultValue={(x.byId.get(key(account))?.amount ?? 0) / 100}
+              />
+            </label>
+            <label>
+              Composição e pendências
+              <input name="note" required defaultValue={x.byId.get(key(account))?.name} />
+            </label>
+            <button>Registrar</button>
+          </form>
+        </section>
       )}
     </>
   );
