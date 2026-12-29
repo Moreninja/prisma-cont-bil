@@ -179,8 +179,11 @@ export function parseStatementDate(raw: string): string | null {
     if (isValidYmd(y, m, d)) return formatYmd(y, m, d);
   }
 
-  // Brazilian DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY (optionally with time)
-  const br = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?$/.exec(s);
+  // Brazilian DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY (optionally with time, comma, dash, or "às")
+  const br =
+    /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})(?:(?:\s*[-,]\s*|\s+(?:[aà]s\s+)?)?\d{1,2}:\d{2}(?::\d{2})?)?$/i.exec(
+      s,
+    );
   if (br) {
     const d = Number(br[1]);
     const m = Number(br[2]);
@@ -1048,7 +1051,18 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
   for (let i = 0; i < Math.min(grid.length, 25); i++) {
     const row = (grid[i] ?? []).map((c) => normalizeText(c));
     let score = 0;
-    if (row.some((c) => c === "data" || c.includes("data ") || c.includes("date"))) score += 3;
+    if (
+      row.some(
+        (c) =>
+          c === "data" ||
+          c.includes("data ") ||
+          c.includes("date") ||
+          c === "horario" ||
+          c.includes("horario") ||
+          c.includes("data/hora"),
+      )
+    )
+      score += 3;
     if (
       row.some(
         (c) =>
@@ -1056,7 +1070,9 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
           c.includes("histor") ||
           c.includes("lancamento") ||
           c.includes("memo") ||
-          c.includes("estabelecimento"),
+          c.includes("estabelecimento") ||
+          c === "tipo" ||
+          c.includes("tipo "),
       )
     )
       score += 3;
@@ -1072,7 +1088,7 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
       )
     )
       score += 3;
-    if (row.some((c) => c.includes("saldo") || c.includes("balance"))) score += 1;
+    if (row.some((c) => c === "id" || c.includes("saldo") || c.includes("balance"))) score += 1;
     if (score > bestScore && score >= 5) {
       bestScore = score;
       headerRowIndex = i;
@@ -1085,28 +1101,29 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
       header.findIndex(
         (h, idx) => !exclude.includes(idx) && preds.some((p) => h === p || h.includes(p)),
       );
+    const findExactOrContains = (exact: string[], contains: string[], exclude: number[] = []) => {
+      const exactIdx = header.findIndex((h, idx) => !exclude.includes(idx) && exact.includes(h));
+      if (exactIdx >= 0) return exactIdx;
+      return find(contains, exclude);
+    };
 
-    const dateCol = find(["data lancamento", "release date", "data mov", "data", "date"]);
-    const descriptionCol = find(
-      [
-        "descricao",
-        "transaction type",
-        "detalhe",
-        "estabelecimento",
-        "memo",
-        "lancamento",
-        "historico",
-      ],
-      dateCol >= 0 ? [dateCol] : [],
+    const sampleDataRows = grid.slice(headerRowIndex + 1, headerRowIndex + 21);
+
+    let dateCol = findExactOrContains(
+      ["data", "date", "horario", "data/hora"],
+      ["data lancamento", "release date", "data mov", "data", "date", "horario", "data/hora"],
     );
-    const historyCol = find(
-      ["historico", "complemento", "categoria", "detalhe"],
-      [dateCol, descriptionCol].filter((x) => x >= 0),
-    );
-    const externalIdCol = find(
-      ["id da operacao", "reference id", "documento", "doc", "fitid", "identificador", "numero"],
-      [dateCol, descriptionCol, historyCol].filter((x) => x >= 0),
-    );
+    // Validate candidate dateCol against sample rows if multiple columns exist
+    if (dateCol < 0) {
+      for (let c = 0; c < header.length; c++) {
+        const hits = sampleDataRows.filter((r) => Boolean(parseStatementDate(r[c] ?? ""))).length;
+        if (hits >= Math.max(1, Math.ceil(sampleDataRows.length * 0.4))) {
+          dateCol = c;
+          break;
+        }
+      }
+    }
+
     const amountCol = find(["valor", "amount", "quantia", "montante"]);
     const debitCol =
       amountCol === -1 ? find(["debito", "saida", "saidas", "debit", "retirada"]) : -1;
@@ -1117,33 +1134,79 @@ export function guessStatementMapping(grid: readonly string[][]): ColumnMapping 
       [amountCol, debitCol, creditCol].filter((x) => x >= 0),
     );
 
-    // Detect D/C / Natureza column only if sample data values actually look like direction indicators
+    const externalIdCol = findExactOrContains(
+      ["id", "fitid", "doc"],
+      ["id da operacao", "reference id", "documento", "doc", "fitid", "identificador", "numero"],
+      [dateCol, amountCol, debitCol, creditCol, balanceCol].filter((x) => x >= 0),
+    );
+
+    // Detect D/C / Natureza column only if sample data values are short direction indicators
+    // AND amountCol does not already carry explicit +/- signs (prevents misclassifying 99Pay's "Tipo" description column).
     let typeCol = -1;
     if (amountCol >= 0) {
-      const candidateTypeCol = find(
-        [
-          "d/c",
-          "dc",
-          "c/d",
-          "cd",
-          "natureza",
-          "sinal",
-          "tipo",
-          "deb/cred",
-          "movimento",
-          "operacao",
-        ],
-        [dateCol, descriptionCol, amountCol, balanceCol, externalIdCol].filter((x) => x >= 0),
+      const amountSamples = sampleDataRows.map((r) => (r[amountCol] ?? "").trim()).filter(Boolean);
+      const hasExplicitSignedAmounts = amountSamples.some((v) =>
+        /(?:^|\s)[+-]\s*(?:R\$|US\$|€|BRL)?\s*\d|\(\s*\d/.test(v),
       );
-      if (candidateTypeCol >= 0) {
-        const sampleRows = grid.slice(headerRowIndex + 1, headerRowIndex + 21);
-        const nonEmpty = sampleRows.map((r) => (r[candidateTypeCol] ?? "").trim()).filter(Boolean);
-        const dirHits = nonEmpty.filter((v) => parseDirectionIndicator(v) !== null).length;
-        if (nonEmpty.length > 0 && dirHits / nonEmpty.length >= 0.6) {
-          typeCol = candidateTypeCol;
+      if (!hasExplicitSignedAmounts) {
+        const candidateTypeCol = find(
+          [
+            "d/c",
+            "dc",
+            "c/d",
+            "cd",
+            "natureza",
+            "sinal",
+            "tipo",
+            "deb/cred",
+            "movimento",
+            "operacao",
+          ],
+          [dateCol, amountCol, balanceCol, externalIdCol].filter((x) => x >= 0),
+        );
+        if (candidateTypeCol >= 0) {
+          const nonEmpty = sampleDataRows
+            .map((r) => (r[candidateTypeCol] ?? "").trim())
+            .filter(Boolean);
+          const dirHits = nonEmpty.filter(
+            (v) => v.length <= 14 && parseDirectionIndicator(v) !== null,
+          ).length;
+          if (nonEmpty.length > 0 && dirHits / nonEmpty.length >= 0.6) {
+            typeCol = candidateTypeCol;
+          }
         }
       }
     }
+
+    const descriptionCol = findExactOrContains(
+      ["descricao", "tipo", "historico", "detalhe", "memo"],
+      [
+        "descricao",
+        "transaction type",
+        "detalhe",
+        "estabelecimento",
+        "memo",
+        "lancamento",
+        "historico",
+        "tipo",
+      ],
+      [dateCol, amountCol, debitCol, creditCol, balanceCol, externalIdCol, typeCol].filter(
+        (x) => x >= 0,
+      ),
+    );
+    const historyCol = find(
+      ["historico", "complemento", "categoria", "detalhe"],
+      [
+        dateCol,
+        descriptionCol,
+        amountCol,
+        debitCol,
+        creditCol,
+        balanceCol,
+        externalIdCol,
+        typeCol,
+      ].filter((x) => x >= 0),
+    );
 
     const resolvedAmountCol =
       amountCol >= 0
@@ -1854,6 +1917,8 @@ export interface RawStatementInput {
   text?: string; // for OFX
   grid?: string[][]; // for CSV / XLS / XLSX / PDF grid
   pdfLines?: string[]; // chronological text lines for PDF
+  /** When true, input.grid was explicitly sliced by a user/saved PdfColumnLayout and must be used as-is. */
+  pdfColumnLayoutApplied?: boolean;
   notes?: string[];
 }
 
@@ -1865,12 +1930,15 @@ export function parseStatementInput(
     existingKeys: readonly ExistingTransactionKey[];
     manualMapping?: ColumnMapping | null;
     savedMapping?: ColumnMapping | null;
+    /** When true, a saved per-account PDF column layout has priority over specialized PDF parsers (2A). */
+    usedSavedPdfLayout?: boolean;
   },
 ): ParsedStatementResult {
   const baseNotes = [...(input.notes ?? [])];
 
   const resolveEffectivePdfGrid = (): string[][] => {
     const rawGrid = input.grid ?? [];
+    if (input.pdfColumnLayoutApplied) return rawGrid;
     const rawMaxCols =
       rawGrid.length > 0 ? Math.max(...rawGrid.slice(0, 30).map((r) => r.length)) : 0;
     if (rawGrid.length >= 2 && rawMaxCols >= 3) {
@@ -1901,16 +1969,24 @@ export function parseStatementInput(
         currency: options.currency,
         format: input.format,
         parserName: "manual_table",
-        parserLabel: "Mapeamento manual de colunas",
+        parserLabel:
+          input.format === "pdf" && options.usedSavedPdfLayout
+            ? "PDF (layout salvo da conta)"
+            : "Mapeamento manual de colunas",
         detectedInstitution: null,
         detectedAccount: null,
         fileOpeningBalance: extracted.fileOpeningBalance,
         fileClosingBalance: extracted.fileClosingBalance,
         existingKeys: options.existingKeys,
         mapping: resolveColumnMapping(options.manualMapping),
-        notes: [...baseNotes, "Colunas aplicadas pelo mapeamento manual."],
+        notes: [
+          ...baseNotes,
+          input.format === "pdf" && options.usedSavedPdfLayout
+            ? "Layout de colunas PDF salvo desta conta aplicado."
+            : "Colunas aplicadas pelo mapeamento manual.",
+        ],
         needsManualMapping: false,
-        usedSavedMapping: false,
+        usedSavedMapping: Boolean(options.usedSavedPdfLayout),
         effectiveGrid: manualGrid,
       });
     }
@@ -1942,7 +2018,48 @@ export function parseStatementInput(
     });
   }
 
-  // PDF specialized parsers (Mercado Pago PDF & Banco Inter PDF — zero regression)
+  // Saved per-account PDF column layout has priority over specialized PDF parsers (2A)
+  if (
+    input.format === "pdf" &&
+    options.usedSavedPdfLayout &&
+    input.pdfColumnLayoutApplied &&
+    input.grid &&
+    input.grid.length > 0
+  ) {
+    const chosenMapping =
+      options.savedMapping && isMappingCompatibleWithGrid(options.savedMapping, input.grid)
+        ? options.savedMapping
+        : guessStatementMapping(input.grid);
+    const savedRes = extractRowsWithMappingDetailed(
+      input.grid,
+      chosenMapping,
+      "PDF (layout salvo)",
+    );
+    return buildStatementReview({
+      rawRows: savedRes.rows,
+      errorRows: savedRes.errorRows,
+      bankAccountId: options.bankAccountId,
+      currency: options.currency,
+      format: "pdf",
+      parserName: "manual_table",
+      parserLabel: "PDF (layout salvo da conta)",
+      detectedInstitution: null,
+      detectedAccount: null,
+      fileOpeningBalance: savedRes.fileOpeningBalance,
+      fileClosingBalance: savedRes.fileClosingBalance,
+      existingKeys: options.existingKeys,
+      mapping: resolveColumnMapping(chosenMapping),
+      notes: [
+        ...baseNotes,
+        "Layout de colunas PDF salvo desta conta aplicado automaticamente. Você pode arrastar os limites se necessário.",
+      ],
+      needsManualMapping: false,
+      usedSavedMapping: true,
+      effectiveGrid: input.grid,
+    });
+  }
+
+  // PDF specialized parsers (Mercado Pago PDF & Banco Inter PDF — zero regression when no saved PDF layout)
   if (input.format === "pdf" && input.pdfLines && input.pdfLines.length > 0) {
     const joinedTop = normalizeText(input.pdfLines.slice(0, 35).join("\n"));
     const isMp =
@@ -2008,7 +2125,7 @@ export function parseStatementInput(
       }
     }
 
-    // Generic PDF (any other bank): convert to structured grid and open manual mapping (or apply saved mapping)
+    // Generic PDF (any other bank, e.g. 99Pay): convert to structured grid and open manual mapping (or apply saved mapping)
     const genericPdfGrid = resolveEffectivePdfGrid();
     if (
       options.savedMapping &&
@@ -2064,7 +2181,7 @@ export function parseStatementInput(
       mapping: guessedPdf,
       notes: [
         ...baseNotes,
-        "Layout de PDF não reconhecido automaticamente. Confira e ajuste as colunas no mapeamento manual antes de confirmar.",
+        "Layout de PDF detectado por colunas. Confira ou arraste os limites das colunas antes de confirmar.",
       ],
       needsManualMapping: true,
       usedSavedMapping: false,

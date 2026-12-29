@@ -697,7 +697,7 @@ describe("Fila local 'Pendentes de aplicação', modais instantâneos e economia
     await waitFor(() => {
       expect(controlsByKindsSpy).toHaveBeenCalledWith("ent-1", "user-1", [
         "period",
-        "bank_mapping",
+        "statement_mapping",
       ]);
     });
     expect(fullControlsSpy).not.toHaveBeenCalled();

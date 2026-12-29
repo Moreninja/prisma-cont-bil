@@ -1,11 +1,13 @@
 import { useMemo } from "react";
 import { RotateCcw, Sparkles, Trash2 } from "lucide-react";
+import type { PdfColumnLayout, PdfPositionedLine } from "@/lib/pdf-table";
 import {
   resolveColumnMapping,
   type ColumnMapping,
   type StatementAmountMode,
 } from "@/lib/statement-import";
 import type { StatementSheetData } from "@/lib/read-statement-file";
+import { PdfColumnEditor } from "@/components/pdf-column-editor";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -41,6 +43,18 @@ export interface StatementManualMappingPanelProps {
   onResetAutoDetect: () => void;
   onClearSavedMapping: () => void;
   onSelectSheet: (sheetName: string) => void;
+  /** Optional interactive PDF column boundary editor props (shown only for PDF files). */
+  pdfPositionedLines?: readonly PdfPositionedLine[] | undefined;
+  pdfLayout?: PdfColumnLayout | null | undefined;
+  pdfValidRowCount?: number | undefined;
+  pdfErrorRowCount?: number | undefined;
+  hasSavedPdfLayout?: boolean | undefined;
+  usedSavedPdfLayout?: boolean | undefined;
+  canSavePdfLayoutNow?: boolean | undefined;
+  savingPdfLayoutNow?: boolean | undefined;
+  onChangePdfLayout?: ((next: PdfColumnLayout) => void) | undefined;
+  onCommitPdfLayout?: ((next: PdfColumnLayout) => void) | undefined;
+  onSavePdfLayoutNow?: (() => void) | undefined;
 }
 
 export function StatementManualMappingPanel({
@@ -55,18 +69,37 @@ export function StatementManualMappingPanel({
   onResetAutoDetect,
   onClearSavedMapping,
   onSelectSheet,
+  pdfPositionedLines,
+  pdfLayout,
+  pdfValidRowCount = 0,
+  pdfErrorRowCount = 0,
+  hasSavedPdfLayout = false,
+  usedSavedPdfLayout = false,
+  canSavePdfLayoutNow = false,
+  savingPdfLayoutNow = false,
+  onChangePdfLayout,
+  onCommitPdfLayout,
+  onSavePdfLayoutNow,
 }: StatementManualMappingPanelProps) {
   const resolved = useMemo(() => resolveColumnMapping(mapping), [mapping]);
 
-  const maxCols = useMemo(() => Math.max(0, ...grid.slice(0, 30).map((r) => r.length)), [grid]);
+  const maxCols = useMemo(() => {
+    const gridMax = Math.max(0, ...grid.slice(0, 30).map((r) => r.length));
+    return Math.max(gridMax, pdfLayout?.columns.length ?? 0);
+  }, [grid, pdfLayout]);
 
   const columnOptions = useMemo(() => {
     const headerRow = resolved.headerRowIndex >= 0 ? (grid[resolved.headerRowIndex] ?? []) : [];
-    return Array.from({ length: maxCols }, (_, i) => ({
-      index: i,
-      label: headerRow[i] ? `Col ${i + 1} — ${headerRow[i].slice(0, 36)}` : `Coluna ${i + 1}`,
-    }));
-  }, [grid, maxCols, resolved.headerRowIndex]);
+    return Array.from({ length: maxCols }, (_, i) => {
+      const pdfLabel = pdfLayout?.columns[i]?.label?.trim();
+      const headerCell = headerRow[i]?.trim();
+      const title = pdfLabel || headerCell;
+      return {
+        index: i,
+        label: title ? `Col ${i + 1} — ${title.slice(0, 36)}` : `Coluna ${i + 1}`,
+      };
+    });
+  }, [grid, maxCols, pdfLayout, resolved.headerRowIndex]);
 
   const colRoleMap = useMemo(() => {
     const roles = new Map<number, string>();
@@ -165,6 +198,14 @@ export function StatementManualMappingPanel({
     });
   };
 
+  const hasPdfEditor = Boolean(
+    pdfPositionedLines &&
+    pdfPositionedLines.length > 0 &&
+    pdfLayout &&
+    onChangePdfLayout &&
+    onCommitPdfLayout,
+  );
+
   return (
     <div className="space-y-4 rounded-md border bg-muted/20 p-4">
       {/* Header & quick actions */}
@@ -172,38 +213,66 @@ export function StatementManualMappingPanel({
         <div className="space-y-0.5">
           <h3 className="text-sm font-semibold text-foreground">Mapeamento manual de colunas</h3>
           <p className="text-xs text-muted-foreground">
-            Escolha a linha de cabeçalho, o formato do valor e as colunas do extrato. A prévia
-            abaixo atualiza instantaneamente.
+            {hasPdfEditor
+              ? "Ajuste o início e o fim das colunas do PDF acima e escolha o papel de cada coluna abaixo. A prévia atualiza instantaneamente."
+              : "Escolha a linha de cabeçalho, o formato do valor e as colunas do extrato. A prévia abaixo atualiza instantaneamente."}
             {usedSavedMapping && " Layout salvo desta conta aplicado."}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 whitespace-nowrap shrink-0 text-xs"
-            onClick={onResetAutoDetect}
-          >
-            <RotateCcw className="mr-1.5 size-3.5" />
-            Detectar automaticamente
-          </Button>
-          {hasSavedMapping && (
+        {!hasPdfEditor && (
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="sm"
-              className="h-8 whitespace-nowrap shrink-0 text-xs text-muted-foreground hover:text-destructive"
-              disabled={clearingSavedMapping}
-              onClick={onClearSavedMapping}
+              className="h-8 whitespace-nowrap shrink-0 text-xs"
+              onClick={onResetAutoDetect}
             >
-              <Trash2 className="mr-1.5 size-3.5" />
-              {clearingSavedMapping ? "Removendo..." : "Esquecer layout salvo"}
+              <RotateCcw className="mr-1.5 size-3.5" />
+              Detectar automaticamente
             </Button>
-          )}
-        </div>
+            {hasSavedMapping && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 whitespace-nowrap shrink-0 text-xs text-muted-foreground hover:text-destructive"
+                disabled={clearingSavedMapping}
+                onClick={onClearSavedMapping}
+              >
+                <Trash2 className="mr-1.5 size-3.5" />
+                {clearingSavedMapping ? "Removendo..." : "Esquecer layout salvo"}
+              </Button>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Interactive PDF Column Boundary Editor */}
+      {hasPdfEditor &&
+        pdfPositionedLines &&
+        pdfLayout &&
+        onChangePdfLayout &&
+        onCommitPdfLayout && (
+          <PdfColumnEditor
+            lines={pdfPositionedLines}
+            layout={pdfLayout}
+            colRoleMap={colRoleMap}
+            validRowCount={pdfValidRowCount}
+            errorRowCount={pdfErrorRowCount}
+            hasSavedPdfLayout={hasSavedPdfLayout || hasSavedMapping}
+            usedSavedPdfLayout={usedSavedPdfLayout}
+            canSaveLayoutNow={canSavePdfLayoutNow}
+            savingLayoutNow={savingPdfLayoutNow}
+            clearingSavedLayout={clearingSavedMapping}
+            onChangeLayout={onChangePdfLayout}
+            onCommitLayout={onCommitPdfLayout}
+            onResetAutoDetect={onResetAutoDetect}
+            onSaveLayoutNow={onSavePdfLayoutNow}
+            onClearSavedLayout={onClearSavedMapping}
+          />
+        )}
 
       {/* Multi-sheet Excel selector */}
       {sheets && sheets.length > 1 && (

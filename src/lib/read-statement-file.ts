@@ -1,5 +1,11 @@
 import { parseDelimited } from "./chart-import";
-import { pdfItemsToGrid, type PdfTextItem } from "./pdf-table";
+import {
+  buildPdfPositionedLines,
+  detectPdfColumnLayout,
+  applyPdfColumnLayout,
+  type PdfPositionedLine,
+  type PdfTextItem,
+} from "./pdf-table";
 import {
   computeFileSha256Hex,
   type RawStatementInput,
@@ -18,6 +24,9 @@ export interface LoadedStatementFile extends RawStatementInput {
   sizeBytes: number;
   sheets?: StatementSheetData[];
   activeSheetName?: string;
+  /** Pre-grouped positioned PDF lines (in memory) for live column boundary adjustments. */
+  pdfPositionedLines?: PdfPositionedLine[];
+  pdfRepeatedLinesDropped?: number;
 }
 
 /** Switches the active Excel sheet on an already-loaded statement file. */
@@ -123,14 +132,25 @@ export async function readStatementFile(file: File): Promise<LoadedStatementFile
     const items: PdfTextItem[] = [];
     for (let p = 1; p <= doc.numPages; p++) {
       const page = await doc.getPage(p);
+      const viewport = page.getViewport({ scale: 1 });
+      const pageWidth =
+        Number.isFinite(viewport.width) && viewport.width > 0 ? viewport.width : undefined;
       const content = await page.getTextContent();
       for (const item of content.items) {
         if (!("str" in item)) continue;
+        const transform = Array.isArray(item.transform) ? item.transform : [];
+        const a = Number(transform[0] ?? 0);
+        const b = Number(transform[1] ?? 0);
+        const fontSize = Math.hypot(a, b) || undefined;
+        const rawWidth = "width" in item ? Number(item.width ?? 0) : 0;
         items.push({
           text: item.str,
-          x: Number(item.transform[4] ?? 0),
-          y: Number(item.transform[5] ?? 0),
+          x: Number(transform[4] ?? 0),
+          y: Number(transform[5] ?? 0),
           page: p,
+          width: Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : undefined,
+          pageWidth,
+          fontSize,
         });
       }
     }
@@ -140,7 +160,9 @@ export async function readStatementFile(file: File): Promise<LoadedStatementFile
       );
     }
     const pdfLines = pdfItemsToChronologicalLines(items);
-    const { rows } = pdfItemsToGrid(items);
+    const { lines: pdfPositionedLines, repeatedLinesDropped } = buildPdfPositionedLines(items);
+    const autoLayout = detectPdfColumnLayout(pdfPositionedLines);
+    const { rows } = applyPdfColumnLayout(pdfPositionedLines, autoLayout, repeatedLinesDropped);
     return {
       fileName: file.name,
       fileSha256,
@@ -148,6 +170,8 @@ export async function readStatementFile(file: File): Promise<LoadedStatementFile
       format: "pdf",
       grid: rows,
       pdfLines,
+      pdfPositionedLines,
+      pdfRepeatedLinesDropped: repeatedLinesDropped,
       notes: [`${doc.numPages} página(s) de PDF lidas localmente.`],
     };
   }

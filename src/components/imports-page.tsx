@@ -38,6 +38,7 @@ import {
   extractSavedBankMappings,
   findClosedPeriodStatementRows,
   saveBankStatementMapping,
+  STATEMENT_MAPPING_CONTROL_KIND,
 } from "@/integrations/firebase/statement-mappings";
 import {
   analyzeImportBatchDeletion,
@@ -46,6 +47,7 @@ import {
   type BatchDeletionAnalysis,
   type BatchDeletionProgress,
 } from "@/integrations/firebase/batch-delete";
+import { applyPdfColumnLayout, detectPdfColumnLayout, type PdfColumnLayout } from "@/lib/pdf-table";
 import {
   readStatementFile,
   selectStatementSheet,
@@ -53,6 +55,7 @@ import {
 } from "@/lib/read-statement-file";
 import {
   guessStatementMapping,
+  isMappingCompatibleWithGrid,
   parseStatementInput,
   type ColumnMapping,
   type ParsedStatementResult,
@@ -125,8 +128,15 @@ export function ImportsPage() {
     refetch: refetchBatches,
   } = useImportBatches(entity.id);
   const { data: controlList = [] } = useQuery({
-    queryKey: ["controls-by-kinds", entity.id, user?.uid ?? "", "period", "bank_mapping"],
-    queryFn: () => listControlsByKinds(entity.id, user!.uid, ["period", "bank_mapping"]),
+    queryKey: [
+      "controls-by-kinds",
+      entity.id,
+      user?.uid ?? "",
+      "period",
+      STATEMENT_MAPPING_CONTROL_KIND,
+    ],
+    queryFn: () =>
+      listControlsByKinds(entity.id, user!.uid, ["period", STATEMENT_MAPPING_CONTROL_KIND]),
     enabled: Boolean(user?.uid),
     staleTime: 2 * 60 * 1000,
   });
@@ -135,6 +145,7 @@ export function ImportsPage() {
   const closedUntil = useMemo(() => extractClosedPeriodDate(controlList), [controlList]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastDedupeScopeRef = useRef<string>("");
   const activeBanks = useMemo(() => bankAccounts.filter((b) => b.is_active), [bankAccounts]);
 
   const [activeTab, setActiveTab] = useState<ImportSectionTab>("statements");
@@ -154,6 +165,9 @@ export function ImportsPage() {
   const [rows, setRows] = useState<ParsedStatementRow[]>([]);
   const [showManualMapping, setShowManualMapping] = useState(false);
   const [manualMapping, setManualMapping] = useState<ColumnMapping | null>(null);
+  const [pdfLayout, setPdfLayout] = useState<PdfColumnLayout | null>(null);
+  const [pdfLayoutSource, setPdfLayoutSource] = useState<"auto" | "saved" | "custom">("auto");
+  const [savingPdfLayoutNow, setSavingPdfLayoutNow] = useState(false);
   const [clearingSavedMapping, setClearingSavedMapping] = useState(false);
   const [rowFilter, setRowFilter] = useState<RowFilter>("all");
   const [reading, setReading] = useState(false);
@@ -210,6 +224,31 @@ export function ImportsPage() {
     return found;
   };
 
+  const slicePdfFileWithLayout = (
+    fileData: LoadedStatementFile,
+    layout: PdfColumnLayout | null,
+    markLayoutApplied: boolean,
+  ): LoadedStatementFile => {
+    if (
+      fileData.format !== "pdf" ||
+      !fileData.pdfPositionedLines ||
+      fileData.pdfPositionedLines.length === 0 ||
+      !layout
+    ) {
+      return fileData;
+    }
+    const { rows: slicedRows } = applyPdfColumnLayout(
+      fileData.pdfPositionedLines,
+      layout,
+      fileData.pdfRepeatedLinesDropped ?? 0,
+    );
+    return {
+      ...fileData,
+      grid: slicedRows,
+      pdfColumnLayoutApplied: markLayoutApplied,
+    };
+  };
+
   const runParse = (
     fileData: LoadedStatementFile,
     bankId: string,
@@ -217,7 +256,9 @@ export function ImportsPage() {
     opts?: {
       overrideMapping?: ColumnMapping | null;
       savedMapping?: ColumnMapping | null;
+      usedSavedPdfLayout?: boolean;
       autoTogglePanel?: boolean;
+      preserveRowFilter?: boolean;
       existingOverride?: readonly BankTransactionRecord[];
     },
   ) => {
@@ -232,11 +273,14 @@ export function ImportsPage() {
       existingKeys: keysForBank,
       manualMapping: opts?.overrideMapping ?? null,
       savedMapping: opts?.savedMapping ?? null,
+      usedSavedPdfLayout: Boolean(opts?.usedSavedPdfLayout),
     });
     setParsed(result);
     setRows(result.rows);
     setManualMapping(result.mapping);
-    setRowFilter("all");
+    if (!opts?.preserveRowFilter) {
+      setRowFilter("all");
+    }
     if (opts?.autoTogglePanel) {
       const hasGrid = Boolean(result.effectiveGrid && result.effectiveGrid.length > 0);
       setShowManualMapping(result.needsManualMapping || (hasGrid && result.rows.length === 0));
@@ -251,17 +295,24 @@ export function ImportsPage() {
     opts?: {
       overrideMapping?: ColumnMapping | null;
       savedMapping?: ColumnMapping | null;
+      usedSavedPdfLayout?: boolean;
       autoTogglePanel?: boolean;
+      preserveRowFilter?: boolean;
     },
   ) => {
     const initial = runParse(fileData, bankId, currency, opts);
     if (initial.periodStart && initial.periodEnd) {
+      const scopeKey = `${bankId}|${initial.periodStart}|${initial.periodEnd}`;
+      if (scopeKey === lastDedupeScopeRef.current && scopedExistingTxns.length > 0) {
+        return initial;
+      }
       try {
         const existing = await fetchScopedExistingForRange(
           bankId,
           initial.periodStart,
           initial.periodEnd,
         );
+        lastDedupeScopeRef.current = scopeKey;
         if (existing.length > 0) {
           return runParse(fileData, bankId, currency, {
             ...opts,
@@ -275,23 +326,73 @@ export function ImportsPage() {
     return initial;
   };
 
+  const prepareLoadedFileForBank = (
+    fileData: LoadedStatementFile,
+    bankId: string,
+  ): {
+    preparedFile: LoadedStatementFile;
+    savedMapping: ColumnMapping | null;
+    usedSavedPdfLayout: boolean;
+  } => {
+    const saved = savedMappingsByBank.get(bankId) ?? null;
+    let fileForBank = fileData;
+
+    if (
+      fileForBank.format === "pdf" &&
+      fileForBank.pdfPositionedLines &&
+      fileForBank.pdfPositionedLines.length > 0
+    ) {
+      if (saved?.pdfLayout) {
+        setPdfLayout(saved.pdfLayout);
+        setPdfLayoutSource("saved");
+        fileForBank = slicePdfFileWithLayout(fileForBank, saved.pdfLayout, true);
+        return {
+          preparedFile: fileForBank,
+          savedMapping: saved.pdfMapping ?? saved.mapping,
+          usedSavedPdfLayout: true,
+        };
+      }
+      const autoLayout = detectPdfColumnLayout(fileForBank.pdfPositionedLines);
+      setPdfLayout(autoLayout);
+      setPdfLayoutSource("auto");
+      fileForBank = slicePdfFileWithLayout(fileForBank, autoLayout, false);
+      return {
+        preparedFile: fileForBank,
+        savedMapping: saved?.pdfMapping ?? saved?.mapping ?? null,
+        usedSavedPdfLayout: false,
+      };
+    }
+
+    setPdfLayout(null);
+    setPdfLayoutSource("auto");
+    if (saved?.sheetName && fileForBank.sheets?.some((s) => s.name === saved.sheetName)) {
+      fileForBank = selectStatementSheet(fileForBank, saved.sheetName);
+    }
+    return {
+      preparedFile: fileForBank,
+      savedMapping: saved?.mapping ?? null,
+      usedSavedPdfLayout: false,
+    };
+  };
+
   const handleBankChange = (newBankId: string) => {
     setSelectedBankId(newBankId);
     setScopedExistingTxns([]);
+    lastDedupeScopeRef.current = "";
     if (loadedFile) {
       const bank = bankAccounts.find((b) => b.id === newBankId);
-      const saved = savedMappingsByBank.get(newBankId);
-      let fileForBank = loadedFile;
-      if (saved?.sheetName && loadedFile.sheets?.some((s) => s.name === saved.sheetName)) {
-        fileForBank = selectStatementSheet(loadedFile, saved.sheetName);
-        setLoadedFile(fileForBank);
-      }
+      const { preparedFile, savedMapping, usedSavedPdfLayout } = prepareLoadedFileForBank(
+        loadedFile,
+        newBankId,
+      );
+      setLoadedFile(preparedFile);
       void runParseWithScopedDedupe(
-        fileForBank,
+        preparedFile,
         newBankId,
         bank?.currency ?? entity.functionalCurrency,
         {
-          savedMapping: saved?.mapping ?? null,
+          savedMapping,
+          usedSavedPdfLayout,
           autoTogglePanel: true,
         },
       );
@@ -309,18 +410,20 @@ export function ImportsPage() {
 
     setReading(true);
     try {
-      let loaded = await readStatementFile(file);
-      const saved = savedMappingsByBank.get(effectiveBankId);
-      if (saved?.sheetName && loaded.sheets?.some((s) => s.name === saved.sheetName)) {
-        loaded = selectStatementSheet(loaded, saved.sheetName);
-      }
-      setLoadedFile(loaded);
-      await runParseWithScopedDedupe(
+      const loaded = await readStatementFile(file);
+      lastDedupeScopeRef.current = "";
+      const { preparedFile, savedMapping, usedSavedPdfLayout } = prepareLoadedFileForBank(
         loaded,
+        effectiveBankId,
+      );
+      setLoadedFile(preparedFile);
+      await runParseWithScopedDedupe(
+        preparedFile,
         effectiveBankId,
         selectedBank?.currency ?? entity.functionalCurrency,
         {
-          savedMapping: saved?.mapping ?? null,
+          savedMapping,
+          usedSavedPdfLayout,
           autoTogglePanel: true,
         },
       );
@@ -335,14 +438,102 @@ export function ImportsPage() {
     if (!loadedFile || !manualMapping || !effectiveBankId) return;
     const next: ColumnMapping = { ...manualMapping, ...patch };
     setManualMapping(next);
+    const fileToParse =
+      loadedFile.format === "pdf" && pdfLayout
+        ? { ...loadedFile, pdfColumnLayoutApplied: true }
+        : loadedFile;
+    if (fileToParse !== loadedFile) setLoadedFile(fileToParse);
     void runParseWithScopedDedupe(
-      loadedFile,
+      fileToParse,
       effectiveBankId,
       selectedBank?.currency ?? entity.functionalCurrency,
       {
         overrideMapping: next,
+        preserveRowFilter: true,
       },
     );
+  };
+
+  /**
+   * Real-time in-memory re-slicing while dragging PDF start/end handles (mouse, touch, or keyboard).
+   * Strictly 0 Firestore reads and 0 Firestore writes during drag.
+   */
+  const handleChangePdfLayout = (nextLayout: PdfColumnLayout) => {
+    if (!loadedFile || !effectiveBankId) return;
+    const colCountChanged = nextLayout.columns.length !== (pdfLayout?.columns.length ?? 0);
+    setPdfLayout(nextLayout);
+    setPdfLayoutSource("custom");
+
+    const slicedFile = slicePdfFileWithLayout(loadedFile, nextLayout, true);
+    setLoadedFile(slicedFile);
+
+    const nextGrid = slicedFile.grid ?? [];
+    const activeMapping =
+      !colCountChanged && manualMapping && isMappingCompatibleWithGrid(manualMapping, nextGrid)
+        ? manualMapping
+        : guessStatementMapping(nextGrid);
+
+    runParse(slicedFile, effectiveBankId, selectedBank?.currency ?? entity.functionalCurrency, {
+      overrideMapping: activeMapping,
+      usedSavedPdfLayout: false,
+      preserveRowFilter: true,
+    });
+  };
+
+  /** Runs scoped deduplication check once the user finishes a drag/keyboard adjustment (never writes to Firestore). */
+  const handleCommitPdfLayout = (finalLayout: PdfColumnLayout) => {
+    if (!loadedFile || !effectiveBankId) return;
+    const slicedFile = slicePdfFileWithLayout(loadedFile, finalLayout, true);
+    const nextGrid = slicedFile.grid ?? [];
+    const activeMapping =
+      manualMapping && isMappingCompatibleWithGrid(manualMapping, nextGrid)
+        ? manualMapping
+        : guessStatementMapping(nextGrid);
+    void runParseWithScopedDedupe(
+      slicedFile,
+      effectiveBankId,
+      selectedBank?.currency ?? entity.functionalCurrency,
+      {
+        overrideMapping: activeMapping,
+        usedSavedPdfLayout: false,
+        preserveRowFilter: true,
+      },
+    );
+  };
+
+  /** Explicit "Salvar layout agora" action (1A) — persists layout for the selected bank account without importing yet. */
+  const handleSavePdfLayoutNow = async () => {
+    if (!user || !effectiveBankId || !selectedBank || !pdfLayout || !manualMapping) return;
+    if (!canEdit) {
+      toast.error("Você não tem permissão de edição nesta entidade.");
+      return;
+    }
+    setSavingPdfLayoutNow(true);
+    try {
+      await saveBankStatementMapping(
+        entity.id,
+        user.uid,
+        effectiveBankId,
+        getBankLedgerDisplayName(selectedBank, accountById),
+        manualMapping,
+        loadedFile?.activeSheetName ?? null,
+        {
+          pdfLayout,
+          pdfMapping: manualMapping,
+          existing: savedMappingForBank,
+        },
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["controls-by-kinds", entity.id] }),
+        queryClient.invalidateQueries({ queryKey: ["controls", entity.id] }),
+      ]);
+      setPdfLayoutSource("saved");
+      toast.success("Layout de colunas do PDF salvo para esta conta.");
+    } catch (err) {
+      toast.error(friendlyError(err, "Não foi possível salvar o layout do PDF."));
+    } finally {
+      setSavingPdfLayoutNow(false);
+    }
   };
 
   const handleSelectSheet = (sheetName: string) => {
@@ -361,7 +552,30 @@ export function ImportsPage() {
   };
 
   const handleResetAutoDetect = () => {
-    if (!loadedFile || !effectiveBankId || !effectiveGrid) return;
+    if (!loadedFile || !effectiveBankId) return;
+    if (
+      loadedFile.format === "pdf" &&
+      loadedFile.pdfPositionedLines &&
+      loadedFile.pdfPositionedLines.length > 0
+    ) {
+      const autoLayout = detectPdfColumnLayout(loadedFile.pdfPositionedLines);
+      setPdfLayout(autoLayout);
+      setPdfLayoutSource("auto");
+      const autoFile = slicePdfFileWithLayout(loadedFile, autoLayout, false);
+      setLoadedFile(autoFile);
+      void runParseWithScopedDedupe(
+        autoFile,
+        effectiveBankId,
+        selectedBank?.currency ?? entity.functionalCurrency,
+        {
+          savedMapping: null,
+          usedSavedPdfLayout: false,
+          preserveRowFilter: true,
+        },
+      );
+      return;
+    }
+    if (!effectiveGrid) return;
     const guessed = guessStatementMapping(effectiveGrid);
     setManualMapping(guessed);
     void runParseWithScopedDedupe(
@@ -389,7 +603,22 @@ export function ImportsPage() {
         queryClient.invalidateQueries({ queryKey: ["controls", entity.id] }),
       ]);
       toast.success("Layout salvo removido para esta conta bancária.");
-      if (loadedFile && effectiveGrid) {
+      if (
+        loadedFile &&
+        loadedFile.format === "pdf" &&
+        loadedFile.pdfPositionedLines &&
+        loadedFile.pdfPositionedLines.length > 0
+      ) {
+        const autoLayout = detectPdfColumnLayout(loadedFile.pdfPositionedLines);
+        setPdfLayout(autoLayout);
+        setPdfLayoutSource("auto");
+        const autoFile = slicePdfFileWithLayout(loadedFile, autoLayout, false);
+        setLoadedFile(autoFile);
+        void runParseWithScopedDedupe(autoFile, effectiveBankId, selectedBank.currency, {
+          savedMapping: null,
+          usedSavedPdfLayout: false,
+        });
+      } else if (loadedFile && effectiveGrid) {
         const guessed = guessStatementMapping(effectiveGrid);
         setManualMapping(guessed);
         void runParseWithScopedDedupe(loadedFile, effectiveBankId, selectedBank.currency, {
@@ -408,7 +637,10 @@ export function ImportsPage() {
     setParsed(null);
     setRows([]);
     setScopedExistingTxns([]);
+    lastDedupeScopeRef.current = "";
     setManualMapping(null);
+    setPdfLayout(null);
+    setPdfLayoutSource("auto");
     setShowManualMapping(false);
     setRowFilter("all");
     setConfirmExtraOpen(false);
@@ -535,6 +767,7 @@ export function ImportsPage() {
       let mappingSaved = false;
       if (parsed.parserName === "manual_table" && manualMapping && selectedBank) {
         try {
+          const isPdfWithLayout = loadedFile.format === "pdf" && Boolean(pdfLayout);
           await saveBankStatementMapping(
             entity.id,
             user.uid,
@@ -542,6 +775,15 @@ export function ImportsPage() {
             getBankLedgerDisplayName(selectedBank, accountById),
             manualMapping,
             loadedFile.activeSheetName ?? null,
+            isPdfWithLayout
+              ? {
+                  pdfLayout,
+                  pdfMapping: manualMapping,
+                  existing: savedMappingForBank,
+                }
+              : {
+                  existing: savedMappingForBank,
+                },
           );
           mappingSaved = true;
         } catch {
@@ -896,7 +1138,10 @@ export function ImportsPage() {
                       )}
                     </div>
 
-                    {effectiveGrid && effectiveGrid.length > 0 && (
+                    {(effectiveGrid && effectiveGrid.length > 0) ||
+                    (loadedFile.format === "pdf" &&
+                      loadedFile.pdfPositionedLines &&
+                      loadedFile.pdfPositionedLines.length > 0) ? (
                       <Button
                         type="button"
                         variant={showManualMapping ? "secondary" : "outline"}
@@ -905,9 +1150,17 @@ export function ImportsPage() {
                         onClick={() => setShowManualMapping((v) => !v)}
                       >
                         <SlidersHorizontal className="mr-1.5 size-3.5" />
-                        {showManualMapping ? "Ocultar mapeamento" : "Mapear colunas"}
+                        {loadedFile.format === "pdf" &&
+                        loadedFile.pdfPositionedLines &&
+                        loadedFile.pdfPositionedLines.length > 0
+                          ? showManualMapping
+                            ? "Ocultar ajuste de colunas"
+                            : "Ajustar colunas do PDF"
+                          : showManualMapping
+                            ? "Ocultar mapeamento"
+                            : "Mapear colunas"}
                       </Button>
-                    )}
+                    ) : null}
                   </div>
 
                   {/* Hard Duplicate File Lock OR Resumable Notice */}
@@ -991,7 +1244,7 @@ export function ImportsPage() {
                     </div>
                   )}
 
-                  {/* Manual Column Mapping Panel */}
+                  {/* Manual Column Mapping Panel (+ Visual PDF Column Editor when format is PDF) */}
                   {showManualMapping && manualMapping && effectiveGrid && (
                     <StatementManualMappingPanel
                       grid={effectiveGrid}
@@ -1005,6 +1258,24 @@ export function ImportsPage() {
                       onResetAutoDetect={handleResetAutoDetect}
                       onClearSavedMapping={() => void handleClearSavedMapping()}
                       onSelectSheet={handleSelectSheet}
+                      pdfPositionedLines={loadedFile.pdfPositionedLines}
+                      pdfLayout={pdfLayout}
+                      pdfValidRowCount={stats.total}
+                      pdfErrorRowCount={stats.errorCount}
+                      hasSavedPdfLayout={Boolean(savedMappingForBank?.pdfLayout)}
+                      usedSavedPdfLayout={pdfLayoutSource === "saved"}
+                      canSavePdfLayoutNow={Boolean(
+                        canEdit &&
+                        user &&
+                        effectiveBankId &&
+                        selectedBank &&
+                        pdfLayout &&
+                        manualMapping,
+                      )}
+                      savingPdfLayoutNow={savingPdfLayoutNow}
+                      onChangePdfLayout={handleChangePdfLayout}
+                      onCommitPdfLayout={handleCommitPdfLayout}
+                      onSavePdfLayoutNow={() => void handleSavePdfLayoutNow()}
                     />
                   )}
 
