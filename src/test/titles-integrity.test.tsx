@@ -453,17 +453,9 @@ describe("Etapas 1 e 2 — Feedback honesto e títulos contabilizados", () => {
     });
   });
 
-  it("não renderiza mais as 7 telas removidas no Workbench (pagar, receber, fluxo, orcamento, diario, razao, contatos)", async () => {
+  it("não renderiza mais as 6 telas removidas no Workbench (pagar, receber, orcamento, diario, razao, contatos)", async () => {
     const client = makeClient();
-    for (const removedPage of [
-      "pagar",
-      "receber",
-      "fluxo",
-      "orcamento",
-      "diario",
-      "razao",
-      "contatos",
-    ]) {
+    for (const removedPage of ["pagar", "receber", "orcamento", "diario", "razao", "contatos"]) {
       const { unmount } = render(
         <QueryClientProvider client={client}>
           <Workbench page={removedPage} title={removedPage} />

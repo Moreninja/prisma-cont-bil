@@ -194,14 +194,13 @@ function makeRule(
 }
 
 describe("Conciliação Bancária unificada — domínio e filtros", () => {
-  it("mantém o menu enxuto sem as 7 telas removidas, preservando Conciliação, Relatórios essenciais e Regras em Cadastros", () => {
+  it("mantém o menu enxuto sem as telas removidas, preservando Conciliação, Relatórios essenciais e Regras em Cadastros", () => {
     const allTos = NAV_GROUPS.flatMap((g) => g.items.map((i) => i.to));
     for (const removed of [
       "/movimentacoes",
       "/classificar",
       "/pagar",
       "/receber",
-      "/fluxo",
       "/orcamento",
       "/diario",
       "/razao",
@@ -210,6 +209,7 @@ describe("Conciliação Bancária unificada — domínio e filtros", () => {
       expect(allTos).not.toContain(removed);
     }
     for (const kept of [
+      "/fluxo",
       "/dashboard",
       "/conciliacao",
       "/importacoes",

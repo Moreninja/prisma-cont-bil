@@ -2,7 +2,7 @@ import { useBooks, type Props } from "./shared";
 import { Backup, History, Period, Registries, Settings } from "./admin";
 import { Trial, Results, Opening, Evolution } from "./reports";
 import { Review, Reconciliation } from "./reconciliation";
-import { Cards } from "./planning";
+import { Cards, Cashflow } from "./planning";
 import { Dashboard } from "./dashboard";
 import { useEntity } from "@/hooks/use-entity";
 import { formatDate } from "@/lib/format";
@@ -32,6 +32,8 @@ function Content({ x, title }: Props & { title: string }) {
       return <Backup x={x} />;
     case "periodos":
       return <Period x={x} />;
+    case "fluxo":
+      return <Cashflow x={x} />;
     case "cartoes":
       return <Cards x={x} />;
     case "centros":
@@ -56,6 +58,7 @@ function Screen({ page, title }: Page) {
   const x = useBooks(page);
   const isReconciliation = page === "conciliacao";
   const range = ![
+    "fluxo",
     "configuracoes",
     "backup",
     "centros",
@@ -126,6 +129,7 @@ function Screen({ page, title }: Page) {
         </div>
       ) : (invalid || foreign) &&
         [
+          "cartoes",
           "evolucao",
           "dre",
           "dfc",

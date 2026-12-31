@@ -69,7 +69,14 @@ async function applyPlanInsideTransaction(params: {
   deletedLineIds: string[];
 }> {
   const { t, entityId, ownerId, plan, closedUntil } = params;
+  if (plan.entryId.startsWith("ci_"))
+    throw Error("Corrija a compra pela importação da fatura em Cartões.");
   const entryRef = doc(db, "entities", entityId, "journal_entries", plan.entryId);
+  if (
+    plan.entryId.length <= 125 &&
+    (await t.get(controlRef(entityId, "cp_" + plan.entryId))).get("data.bill")
+  )
+    throw Error("Lançamento vinculado a uma fatura. Desvincule em Cartões antes de editar.");
   const entrySnap = await t.get(entryRef);
   if (!entrySnap.exists()) {
     throw new Error("Lançamento contábil não encontrado.");

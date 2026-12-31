@@ -1002,7 +1002,7 @@ export function ImportsPage() {
       <div
         role="tablist"
         aria-label="Tipo de importação"
-        className="inline-flex rounded-lg border bg-muted/40 p-1 text-sm"
+        className="inline-flex flex-wrap rounded-lg border bg-muted/40 p-1 text-sm"
       >
         <button
           type="button"
@@ -1032,6 +1032,12 @@ export function ImportsPage() {
           <FileSpreadsheet className="size-4" />
           Lançamentos contábeis (Planilha)
         </button>
+        <Link
+          to="/cartoes"
+          className="flex items-center gap-2 rounded-md px-3.5 py-1.5 font-medium text-muted-foreground hover:bg-background"
+        >
+          Faturas de cartão (PDF)
+        </Link>
       </div>
 
       {activeTab === "journal" ? (

@@ -210,88 +210,22 @@ export async function applyMonthlyAggregateDeltas(
 ): Promise<Control[] | null> {
   if (deltas.length === 0 && postedEntryCountDelta === 0) return null;
 
-  const touchedMonths = [
-    ...new Set(deltas.map((d) => d.month).filter((m) => /^\d{4}-\d{2}$/.test(m))),
-  ].sort();
-  if (touchedMonths.length === 0) return null;
-
-  assertOnlineForWrite("atualizar resumos mensais");
-
-  let writtenControls: Control[] | null = null;
-  let writtenMeta: Control | null = null;
-
-  await runTransaction(db, async (t: Transaction) => {
-    const metaSnap = await t.get(controlRef(entityId, AGG_META_ID));
-    if (!metaSnap.exists() || metaSnap.get("data.version") !== AGG_VERSION) {
-      // Not initialized yet; next dashboard load will bootstrap cleanly from ledger
-      return;
-    }
-
-    const meta = docToControl(
-      metaSnap.id,
-      metaSnap.data(),
-      metaSnap.get("updatedAt")?.toDate?.()?.toISOString?.() ?? "",
-    );
-
-    // Read all existing shards (0..AGG_MAX_SHARDS_PER_MONTH-1) for only the touched months
-    const existingForTouched: Control[] = [];
-    for (const ym of touchedMonths) {
-      for (let shard = 0; shard < AGG_MAX_SHARDS_PER_MONTH; shard++) {
-        const snap = await t.get(controlRef(entityId, aggMonthControlId(ym, shard)));
-        if (snap.exists()) {
-          existingForTouched.push(docToControl(snap.id, snap.data(), ""));
-        } else if (shard > 0) {
-          break;
-        }
-      }
-    }
-
-    const { updatedControls } = applyDeltasToMonthControls(existingForTouched, deltas);
-    for (const ctrl of updatedControls) {
-      writeControl(t, entityId, ownerId, ctrl);
-    }
-
-    // Ensure touched months are listed in agg_meta.data.months
-    const monthSet = new Set(
-      (meta.data["months"] ?? "")
-        .split(",")
-        .map((m) => m.trim())
-        .filter((m) => /^\d{4}-\d{2}$/.test(m)),
-    );
-    for (const ym of touchedMonths) monthSet.add(ym);
-    const nowIso = new Date().toISOString();
-    const nextMeta: Control = {
-      id: AGG_META_ID,
-      kind: AGG_META_KIND,
-      name: meta.name || "Metadados de saldos agregados",
-      date: nowIso.slice(0, 10),
-      amount: Math.max(0, meta.amount + postedEntryCountDelta),
-      data: {
-        ...meta.data,
-        version: AGG_VERSION,
-        syncedAt: nowIso,
-        months: [...monthSet].sort().join(","),
-      },
-    };
-    writeControl(t, entityId, ownerId, nextMeta);
-    writtenControls = updatedControls;
-    writtenMeta = nextMeta;
+  const writtenControls = await runTransaction(db, (t) =>
+    writeAggregateDeltas(t, entityId, ownerId, deltas, postedEntryCountDelta),
+  );
+  if (!writtenControls.length) return null;
+  const nowIso = new Date().toISOString();
+  const mirrorDocs: Control[] = writtenControls.map((c) => ({
+    ...c,
+    updated: nowIso,
+  }));
+  await applyLocalMirrorMutation({
+    uid: ownerId,
+    entityId,
+    upserts: [{ collection: "controls", records: mirrorDocs }],
   });
 
-  if (writtenControls) {
-    const nowIso = new Date().toISOString();
-    const mirrorDocs: Control[] = [
-      ...(writtenControls as Control[]),
-      ...(writtenMeta ? [writtenMeta as Control] : []),
-    ].map((c) => ({ ...c, updated: nowIso }));
-    await applyLocalMirrorMutation({
-      uid: ownerId,
-      entityId,
-      upserts: [{ collection: "controls", records: mirrorDocs }],
-    });
-  }
-
-  return writtenControls;
+  return writtenControls.filter((c) => c.id !== AGG_META_ID);
 }
 
 export interface PostedDraftEntryForDelta {
@@ -345,4 +279,75 @@ export async function safeApplyMonthlyAggregateDeltas(
     );
     return null;
   }
+}
+
+/** Call after all other transaction reads. Invoice progress and accounting totals commit together. */
+export async function writeAggregateDeltas(
+  t: Transaction,
+  entityId: string,
+  ownerId: string,
+  deltas: readonly MonthlyAggregateDelta[],
+  postedEntryCountDelta: number,
+): Promise<Control[]> {
+  const touchedMonths = [
+    ...new Set(deltas.map((d) => d.month).filter((m) => /^\d{4}-\d{2}$/.test(m))),
+  ].sort();
+  if (touchedMonths.length === 0) return [];
+
+  assertOnlineForWrite("atualizar resumos mensais");
+
+  const metaSnap = await t.get(controlRef(entityId, AGG_META_ID));
+  if (!metaSnap.exists() || metaSnap.get("data.version") !== AGG_VERSION) {
+    // Not initialized yet; next dashboard load will bootstrap cleanly from ledger
+    return [];
+  }
+
+  const meta = docToControl(
+    metaSnap.id,
+    metaSnap.data(),
+    metaSnap.get("updatedAt")?.toDate?.()?.toISOString?.() ?? "",
+  );
+
+  // Read all existing shards (0..AGG_MAX_SHARDS_PER_MONTH-1) for only the touched months
+  const existingForTouched: Control[] = [];
+  for (const ym of touchedMonths) {
+    for (let shard = 0; shard < AGG_MAX_SHARDS_PER_MONTH; shard++) {
+      const snap = await t.get(controlRef(entityId, aggMonthControlId(ym, shard)));
+      if (snap.exists()) {
+        existingForTouched.push(docToControl(snap.id, snap.data(), ""));
+      } else if (shard > 0) {
+        break;
+      }
+    }
+  }
+
+  const { updatedControls } = applyDeltasToMonthControls(existingForTouched, deltas);
+  for (const ctrl of updatedControls) {
+    writeControl(t, entityId, ownerId, ctrl);
+  }
+
+  // Ensure touched months are listed in agg_meta.data.months
+  const monthSet = new Set(
+    (meta.data["months"] ?? "")
+      .split(",")
+      .map((m) => m.trim())
+      .filter((m) => /^\d{4}-\d{2}$/.test(m)),
+  );
+  for (const ym of touchedMonths) monthSet.add(ym);
+  const nowIso = new Date().toISOString();
+  const nextMeta: Control = {
+    id: AGG_META_ID,
+    kind: AGG_META_KIND,
+    name: meta.name || "Metadados de saldos agregados",
+    date: nowIso.slice(0, 10),
+    amount: Math.max(0, meta.amount + postedEntryCountDelta),
+    data: {
+      ...meta.data,
+      version: AGG_VERSION,
+      syncedAt: nowIso,
+      months: [...monthSet].sort().join(","),
+    },
+  };
+  writeControl(t, entityId, ownerId, nextMeta);
+  return [...updatedControls, nextMeta];
 }

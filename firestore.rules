@@ -52,8 +52,8 @@ service cloud.firestore {
     }
 
     function periodOpen(entityId, date) {
-      let period = get(/databases/$(database)/documents/entities/$(entityId)/controls/period);
-      return period == null || date > period.data.date;
+      let periodPath = /databases/$(database)/documents/entities/$(entityId)/controls/period;
+      return !exists(periodPath) || date > get(periodPath).data.date;
     }
 
     function newJournal(entityId, entryId) {
@@ -877,13 +877,15 @@ service cloud.firestore {
           && incoming().data is map && incoming().data.size() <= 1000
           && (resource == null || (existing().kind != 'log' && existing().kind == incoming().kind))
           && (controlId != 'period' || (incoming().kind == 'period' && (incoming().date == '' || incoming().date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))))
-          && (!(incoming().kind in ['title','match','budget','purchase','payment']) ||
+          && (!(incoming().kind in ['title','match','budget','purchase','payment','card_invoice','card_payment','card_link']) ||
             (periodOpen(entityId,incoming().date) && (resource == null || periodOpen(entityId,existing().date))));
         allow delete: if isVerified() && isValidId(entityId) && isValidId(controlId)
           && ownsEntity(entityId)
           && existing().ownerId == request.auth.uid
-          && existing().kind == 'title'
-          && (!('paid' in existing().data) || existing().data.paid == '' || existing().data.paid == '0')
+          && ((existing().kind == 'title'
+            && (!('paid' in existing().data) || existing().data.paid == '' || existing().data.paid == '0'))
+            || (existing().kind == 'card_invoice' && controlId.matches('^ci_.*'))
+            || (existing().kind in ['card_payment','card_link'] && controlId.matches('^cp_.*')))
           && periodOpen(entityId, existing().date);
       }
 
