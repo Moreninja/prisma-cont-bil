@@ -29,7 +29,6 @@ import { formatDate } from "@/lib/format";
 import { SYNTHETIC_TABLE_ROW_CLASS } from "@/lib/account-styles";
 import { createJournalEntryWithLines } from "@/integrations/firebase/accounting-db";
 import {
-  useFinancialTransactionsScoped,
   useJournalEntriesInRange,
   useJournalEntryLinesByAccount,
   useJournalEntryLinesByEntryIds,
@@ -594,39 +593,11 @@ function ResultGroupDetail({
 }
 
 export function Results({ x }: Props) {
-  const [cash, toggle] = useState(false),
-    [detail, open] = useState("");
+  const [detail, open] = useState("");
   const groups = x.byId.get("groups")?.data ?? {};
   const dates = useMemo(() => months(x.start, x.end), [x.start, x.end]);
 
-  // On-demand scoped data ONLY when cash-basis toggle is enabled
-  const cashRangeScope = useMemo(
-    () => ({ startDate: month(x.start, -12), endDate: x.end }),
-    [x.start, x.end],
-  );
-  const cashFinScope = useMemo(
-    () => ({ startDate: month(x.start, -13), endDate: month(x.end, 1) }),
-    [x.start, x.end],
-  );
-  const cashEntriesQuery = useJournalEntriesInRange(x.e, cashRangeScope, { enabled: cash });
-  const cashEntryIds = useMemo(
-    () =>
-      (cashEntriesQuery.data ?? [])
-        .filter(
-          (e) =>
-            (e.status === "posted" || e.status === "reversed") &&
-            !["opening", "closing"].includes(e.origin),
-        )
-        .map((e) => e.id),
-    [cashEntriesQuery.data],
-  );
-  const cashLinesQuery = useJournalEntryLinesByEntryIds(x.e, cashEntryIds, {
-    enabled: cash && cashEntryIds.length > 0,
-  });
-  const cashFinancialQuery = useFinancialTransactionsScoped(x.e, cashFinScope, { enabled: cash });
-
-  const useAggregateFastPath = !cash && Boolean(x.aggregates?.initialized);
-
+  const useAggregateFastPath = Boolean(x.aggregates?.initialized);
   const accounts = useMemo(
     () =>
       x.analytic
@@ -642,37 +613,19 @@ export function Results({ x }: Props) {
   // Cash or fallback line-based calculation
   const lineBased = useMemo(() => {
     if (useAggregateFastPath) return null;
-    const rawRows = cash
-      ? ledger(cashEntriesQuery.data ?? [], cashLinesQuery.data ?? []).rows
-      : x.book.rows;
-    const finList = cash ? (cashFinancialQuery.data ?? []) : x.financial;
-    const linked = new Map(finList.map((f) => [f.id, f.txn_date]));
-    const rows = rawRows
+    const rows = x.book.rows
       .filter(
         (l) =>
           x.accountById.get(l.account_id)?.nature === 4 &&
           !["opening", "closing"].includes(l.entry.origin),
       )
-      .map((l) => ({
-        ...l,
-        reportDate:
-          cash && l.entry.origin === "financial"
-            ? (linked.get(l.entry.financial_transaction_id ?? "") ?? l.date)
-            : l.date,
-      }));
+      .map((l) => ({ ...l, reportDate: l.date }));
     const currentRows = filterReversedPairs(rows.filter((l) => x.within(l.reportDate)));
     const priorRows = filterReversedPairs(
       rows.filter((l) => l.reportDate >= month(x.start, -12) && l.reportDate <= month(x.end, -12)),
     );
     return { currentRows, priorRows, summary: summarizeResult(currentRows, x.accountById) };
-  }, [
-    useAggregateFastPath,
-    cash,
-    cashEntriesQuery.data,
-    cashLinesQuery.data,
-    cashFinancialQuery.data,
-    x,
-  ]);
+  }, [useAggregateFastPath, x]);
 
   const totals = useMemo(() => {
     const byMonth = x.aggregates?.byMonth;
@@ -774,12 +727,6 @@ export function Results({ x }: Props) {
   const summary = useAggregateFastPath ? x.resultSummary : (lineBased?.summary ?? x.resultSummary);
   const { revenue, expense, net } = summary;
   const shown = totals.find((t) => t.name === detail);
-  const cashLoading =
-    cash &&
-    (cashEntriesQuery.isPending ||
-      cashFinancialQuery.isPending ||
-      (cashEntryIds.length > 0 && cashLinesQuery.isPending));
-
   return (
     <>
       <Metrics
@@ -790,62 +737,35 @@ export function Results({ x }: Props) {
           Margem: percent(net, revenue),
         }}
       />
-      <div className="tools">
-        <label>
-          <input type="checkbox" checked={cash} onChange={() => toggle(!cash)} /> Visão financeira
-          por data de pagamento
-        </label>
-      </div>
-      {cash && (
-        <p>
-          Reclassifica a data de movimentos financeiros vinculados. Ajustes manuais e lançamentos
-          diretos conservam a data contábil.
-        </p>
-      )}
-      {cashLoading ? (
-        <p role="status" className="text-xs text-muted-foreground">
-          Carregando visão financeira por data de pagamento…
-        </p>
-      ) : (
-        <>
-          <Grid
-            headers={[
-              "Grupo",
-              ...dates,
-              "Realizado",
-              "Orçado",
-              "Desvio",
-              "Ano anterior",
-              "AH",
-              "AV",
-            ]}
-            rows={totals.map((t) => [
-              t.name,
-              ...t.values,
-              t.total,
-              t.budget,
-              t.total - t.budget,
-              t.previous,
-              percent(t.total - t.previous, t.previous),
-              percent(t.total, revenue),
-            ])}
-            action={(i) => <button onClick={() => open(totals[i]!.name)}>Detalhar</button>}
-          />
-          <Grid
-            headers={["Total", ...dates, "Acumulado"]}
-            rows={[
-              ["Resultado", ...dates.map((_, i) => sum(totals, (t) => t.values[i] ?? 0)), net],
-            ]}
-          />
-          {shown && (
-            <ResultGroupDetail
-              x={x}
-              groupName={shown.name}
-              accountIds={shown.ids}
-              existingRows={shown.current}
-            />
-          )}
-        </>
+      <p>
+        Resultado por competência. Consulte os vencimentos no{" "}
+        <Link to="/fluxo">fluxo de caixa</Link>.
+      </p>
+      <Grid
+        headers={["Grupo", ...dates, "Realizado", "Orçado", "Desvio", "Ano anterior", "AH", "AV"]}
+        rows={totals.map((t) => [
+          t.name,
+          ...t.values,
+          t.total,
+          t.budget,
+          t.total - t.budget,
+          t.previous,
+          percent(t.total - t.previous, t.previous),
+          percent(t.total, revenue),
+        ])}
+        action={(i) => <button onClick={() => open(totals[i]!.name)}>Detalhar</button>}
+      />
+      <Grid
+        headers={["Total", ...dates, "Acumulado"]}
+        rows={[["Resultado", ...dates.map((_, i) => sum(totals, (t) => t.values[i] ?? 0)), net]]}
+      />
+      {shown && (
+        <ResultGroupDetail
+          x={x}
+          groupName={shown.name}
+          accountIds={shown.ids}
+          existingRows={shown.current}
+        />
       )}
       <p>
         AV sobre a soma dos grupos positivos. O orçamento considera os meses inteiros selecionados.

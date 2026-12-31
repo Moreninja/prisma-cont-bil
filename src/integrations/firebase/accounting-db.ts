@@ -1409,7 +1409,7 @@ interface Posting {
   reversalOf?: string | null;
   financialTransactionId?: string | null;
 }
-function writeEntry(
+export function writeEntry(
   t: Transaction,
   entityId: string,
   ownerId: string,

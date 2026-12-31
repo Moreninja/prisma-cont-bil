@@ -380,7 +380,7 @@ describe("Menu lateral reorganizado em grupos sanfona", () => {
     cleanup();
   });
 
-  it("preserva todas as 24 telas nos grupos corretos com os novos nomes", () => {
+  it("preserva todas as 25 telas nos grupos corretos com os novos nomes", () => {
     const groupsByLabel = new Map(NAV_GROUPS.map((g) => [g.label, g]));
     expect(NAV_GROUPS.map((g) => g.label)).toEqual([
       "Principal",
@@ -400,6 +400,7 @@ describe("Menu lateral reorganizado em grupos sanfona", () => {
     expect(groupsByLabel.get("Financeiro")?.items.map((i) => i.title)).toEqual([
       "Extratos Bancários",
       "Cartões de Crédito",
+      "Fluxo de Caixa",
       "Importações",
     ]);
 
@@ -435,7 +436,7 @@ describe("Menu lateral reorganizado em grupos sanfona", () => {
     ]);
 
     const allItems = NAV_GROUPS.flatMap((g) => g.items);
-    expect(allItems).toHaveLength(24);
+    expect(allItems).toHaveLength(25);
   });
 
   it("gerencia estado dos grupos sanfona (inicia só no grupo ativo, alterna múltiplos grupos, auto-expande rota ativa)", () => {

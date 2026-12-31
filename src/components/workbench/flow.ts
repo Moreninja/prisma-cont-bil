@@ -1,11 +1,23 @@
+import { projected } from "@/lib/card-bills";
 import type { Books } from "./model";
 import type { Control } from "@/integrations/firebase/controls";
 import { cents } from "@/lib/posting";
 import { sum } from "@/lib/books";
 export const openAmount = (r: Control) => r.amount - Number(r.data["paid"] ?? 0);
 export function pending(x: Books) {
-  return x.items.filter(
-    (r) => ["title", "purchase"].includes(r.kind) && openAmount(r) && !r.data["cancel"],
+  const managed = new Set(
+    x.items
+      .filter((i) => i.kind === "card_invoice" && i.data["status"] === "confirmed")
+      .map((i) => i.data["card"]),
+  );
+  return projected(x.items).concat(
+    x.items.filter(
+      (r) =>
+        ["title", "purchase"].includes(r.kind) &&
+        openAmount(r) &&
+        !r.data["cancel"] &&
+        !(r.kind === "purchase" && managed.has(r.data["card"])),
+    ),
   );
 }
 export function available(x: Books, end: string) {

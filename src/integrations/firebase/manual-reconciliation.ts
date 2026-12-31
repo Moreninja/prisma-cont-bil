@@ -1,4 +1,4 @@
-import { doc, runTransaction, serverTimestamp } from "firebase/firestore";
+import { doc, runTransaction, serverTimestamp, type Transaction } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { assertOnlineForWrite } from "@/lib/connectivity";
 import type { FinancialTransactionRecord, JournalEntryLineRecord } from "./accounting-db";
@@ -40,6 +40,12 @@ function parseCsvIds(raw: string | undefined): string[] {
 export async function runManualReconciliation(
   params: ManualReconciliationParams,
 ): Promise<ManualReconciliationResult> {
+  const task = prepareManualReconciliation(params);
+  return task.apply(await runTransaction(db, task.write));
+}
+
+// Allow a payment allocation to share the same commit, locks and audit trail.
+export function prepareManualReconciliation(params: ManualReconciliationParams) {
   const {
     entityId,
     ownerId,
@@ -76,7 +82,7 @@ export async function runManualReconciliation(
     ? { ...matchControl.data, undone: "1" }
     : { ...matchControl.data };
 
-  const updatedFinancialIds = await runTransaction(db, async (t) => {
+  const write = async (t: Transaction) => {
     const locks = await Promise.all(ids.map((id) => t.get(controlRef(entityId, `lock_${id}`))));
     const sources = await Promise.all(
       linked.map((f) => t.get(doc(db, "entities", entityId, "financial_transactions", f.id))),
@@ -115,51 +121,54 @@ export async function runManualReconciliation(
     });
 
     return updatedFinIds;
-  });
-
-  const nowIso = new Date().toISOString();
-  const nextMatchControl: Control = {
-    ...matchControl,
-    data: nextMatchData,
-    updated: nowIso,
   };
-  const lockControls: Control[] = ids.map((id) => ({
-    id: `lock_${id}`,
-    kind: "lock",
-    name: "Vínculo",
-    date: matchControl.date,
-    amount: 0,
-    data: { match: undo ? "" : matchControl.id },
-    updated: nowIso,
-  }));
-  const patchedControls: Control[] = [...lockControls, nextMatchControl];
 
-  await applyLocalMirrorMutation({
-    uid: ownerId,
-    entityId,
-    upserts: [{ collection: "controls", records: patchedControls }],
-    ...(updatedFinancialIds.length > 0
-      ? {
-          patches: [
-            {
-              collection: "financial_transactions",
-              ids: updatedFinancialIds,
-              patch: { reconciliation_status: nextStatus, updated_at: nowIso },
-            },
-          ],
-        }
-      : {}),
-  });
+  const apply = async (updatedFinancialIds: string[]): Promise<ManualReconciliationResult> => {
+    const nowIso = new Date().toISOString();
+    const nextMatchControl: Control = {
+      ...matchControl,
+      data: nextMatchData,
+      updated: nowIso,
+    };
+    const lockControls: Control[] = ids.map((id) => ({
+      id: `lock_${id}`,
+      kind: "lock",
+      name: "Vínculo",
+      date: matchControl.date,
+      amount: 0,
+      data: { match: undo ? "" : matchControl.id },
+      updated: nowIso,
+    }));
+    const patchedControls: Control[] = [...lockControls, nextMatchControl];
 
-  return {
-    matchControl: nextMatchControl,
-    updatedFinancialIds,
-    patch: {
-      controls: patchedControls,
-      financialStatusUpdates: updatedFinancialIds.map((id) => ({
-        id,
-        reconciliation_status: nextStatus,
-      })),
-    },
+    await applyLocalMirrorMutation({
+      uid: ownerId,
+      entityId,
+      upserts: [{ collection: "controls", records: patchedControls }],
+      ...(updatedFinancialIds.length > 0
+        ? {
+            patches: [
+              {
+                collection: "financial_transactions",
+                ids: updatedFinancialIds,
+                patch: { reconciliation_status: nextStatus, updated_at: nowIso },
+              },
+            ],
+          }
+        : {}),
+    });
+
+    return {
+      matchControl: nextMatchControl,
+      updatedFinancialIds,
+      patch: {
+        controls: patchedControls,
+        financialStatusUpdates: updatedFinancialIds.map((id) => ({
+          id,
+          reconciliation_status: nextStatus,
+        })),
+      },
+    };
   };
+  return { write, apply };
 }

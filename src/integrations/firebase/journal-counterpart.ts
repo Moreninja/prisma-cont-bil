@@ -40,6 +40,8 @@ export async function updateJournalEntryCounterparts(
     throw new Error("Nenhuma alteração de contrapartida para gravar.");
   }
 
+  if (plan.entryId.startsWith("ci_"))
+    throw Error("Corrija a compra pela importação da fatura em Cartões.");
   const entryRef = doc(db, "entities", entityId, "journal_entries", plan.entryId);
   const periodRef = controlRef(entityId, "period");
   let syncedFinancialCategory: CounterpartUpdateResult["syncedFinancialCategory"] = null;
@@ -47,6 +49,11 @@ export async function updateJournalEntryCounterparts(
   try {
     await runTransaction(db, async (t) => {
       // 1. Read period lock + parent journal entry + all target lines (+ optional financial txn)
+      if (
+        plan.entryId.length <= 125 &&
+        (await t.get(controlRef(entityId, "cp_" + plan.entryId))).get("data.bill")
+      )
+        throw Error("Lançamento vinculado a uma fatura. Desvincule em Cartões antes de editar.");
       const [periodSnap, entrySnap] = await Promise.all([t.get(periodRef), t.get(entryRef)]);
       if (!entrySnap.exists()) {
         throw new Error("Lançamento contábil não encontrado.");

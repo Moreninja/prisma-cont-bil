@@ -328,6 +328,18 @@ export function evaluateJournalEntriesDeletion(
     for (const l of list) targetLineIds.add(l.id);
   }
   const reconciledItems: string[] = [];
+  for (const c of allControls) {
+    if (c.kind === "card_payment" && targetEntryIds.has(c.data["entry"] ?? ""))
+      reconciledItems.push("Pagamento vinculado a uma fatura. Desvincule em Cartões.");
+    if (c.kind === "card_invoice") {
+      const b = JSON.parse(c.data["payload"]!) as import("@/lib/card-bills").Bill;
+      if (
+        b.items.some((i) => targetEntryIds.has(i.choice)) ||
+        b.postings.some((p) => targetEntryIds.has(p.id))
+      )
+        reconciledItems.push("Lançamento vinculado à fatura " + c.name + ". Confira em Cartões.");
+    }
+  }
   for (const lineId of targetLineIds) {
     const lock = controlById.get(`lock_${lineId}`);
     if (lock && lock.data["match"]) {
@@ -720,6 +732,13 @@ export function createFirestoreJournalDeletionStore(
       const txLines = allUnitLines.filter((l) => txLineIds.has(l.id));
 
       const res = await runTransaction(db, async (t: Transaction) => {
+        const cardLocks = await Promise.all(
+          entries
+            .filter((e) => e.id.length <= 125)
+            .map((e) => t.get(controlRef(entityId, "cp_" + e.id))),
+        );
+        if (cardLocks.some((c) => c.get("data.bill")))
+          throw Error("Desvincule o lançamento da fatura antes de excluir.");
         const entrySnaps = await Promise.all(
           entries.map((e) => t.get(doc(db, "entities", entityId, "journal_entries", e.id))),
         );
@@ -877,6 +896,13 @@ export function createFirestoreJournalDeletionStore(
 
       const txResult = await runTransaction(db, async (t: Transaction) => {
         // 1) All reads first
+        const cardLocks = await Promise.all(
+          unit.entries
+            .filter((e) => e.id.length <= 125)
+            .map((e) => t.get(controlRef(entityId, "cp_" + e.id))),
+        );
+        if (cardLocks.some((c) => c.get("data.bill")))
+          throw Error("Desvincule o lançamento da fatura antes de excluir.");
         const entrySnaps = await Promise.all(
           unit.entries.map((e) => t.get(doc(db, "entities", entityId, "journal_entries", e.id))),
         );

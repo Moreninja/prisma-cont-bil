@@ -15,9 +15,18 @@ import {
 import firebaseConfig from "../../firebase-applet-config.json";
 import { isBrowserOnline } from "@/lib/connectivity";
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const testing = import.meta.env.MODE === "test";
+const app =
+  getApps().length > 0
+    ? getApp()
+    : initializeApp(
+        testing
+          ? { projectId: "demo-prisma", apiKey: "demo-test-only", appId: "demo-prisma-tests" }
+          : firebaseConfig,
+      );
 
 function createFirestoreDb(): Firestore {
+  if (testing) return initializeFirestore(app, { host: "127.0.0.1:8778", ssl: false }, "(default)");
   if (typeof window === "undefined") {
     return getFirestore(app, firebaseConfig.firestoreDatabaseId);
   }
@@ -111,4 +120,4 @@ async function testConnection() {
   }
 }
 
-void testConnection();
+if (!testing) void testConnection();

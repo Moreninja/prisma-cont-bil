@@ -1,3 +1,4 @@
+import { CardCenter } from "./card-center";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { type Control } from "@/integrations/firebase/controls";
@@ -1395,131 +1396,145 @@ export function Cards({ x }: Props) {
       </details>
       {card && (
         <>
-          <select value={card.id} onChange={(e) => select(e.target.value)}>
+          <select
+            aria-label="Selecionar cartão"
+            disabled={x.busy}
+            value={card.id}
+            onChange={(e) => select(e.target.value)}
+          >
             {cards.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
               </option>
             ))}
           </select>
-          <Metrics
-            values={{
-              Limite: money(card.amount),
-              Disponível: money(card.amount + sum(purchases, openAmount)),
-              Fechamento: "Dia " + card.data["close"],
-              Vencimento: "Dia " + card.data["due"],
-            }}
-          />
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const form = e.currentTarget,
-                f = new FormData(form);
-              void x.run(async () => {
-                await x.save(
-                  add(
-                    field(f, "date"),
-                    field(f, "name"),
-                    readAmount(field(f, "amount")),
-                    Number(f.get("count")),
-                    field(f, "category"),
-                  ),
-                  "Compra ou crédito na fatura",
-                );
-                form.reset();
-              });
-            }}
-          >
-            <label>
-              Data da compra
-              <input type="date" name="date" required defaultValue={iso()} />
-            </label>
-            <label>
-              Descrição
-              <input name="name" required />
-            </label>
-            <label>
-              Valor (− para crédito/devolução)
-              <input name="amount" required />
-            </label>
-            <label>
-              Parcelas
-              <input name="count" required type="number" min="1" max="360" defaultValue={1} />
-            </label>
-            <Category x={x} />
-            <button>Lançar</button>
-          </form>
+          <CardCenter x={x} card={card} key={card.id} />
           <details>
-            <summary>Importar fatura CSV</summary>
+            <summary>Projeções manuais e CSV anteriores</summary>
             <p>
-              Sem cabeçalho. Uma compra por linha, no formato AAAA-MM-DD;Descrição;Valor. Confira
-              antes de importar.
+              Estes registros antigos são previsões sem lançamento contábil automático. Para compras
+              semanais, registre as partidas em Lançamentos e confira na importação. Depois de
+              importar, o fluxo deste cartão usa apenas as faturas e seus cronogramas.
             </p>
-            <input
-              type="file"
-              accept=".csv"
-              onChange={async (e) => paste((await e.target.files?.[0]?.text()) ?? "")}
+            <Metrics
+              values={{
+                Limite: money(card.amount),
+                Disponível: money(card.amount + sum(purchases, openAmount)),
+                Fechamento: "Dia " + card.data["close"],
+                Vencimento: "Dia " + card.data["due"],
+              }}
             />
-            <textarea value={csv} onChange={(e) => paste(e.target.value)} />
-            <button
-              disabled={!csv || x.busy}
-              onClick={() =>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const form = e.currentTarget,
+                  f = new FormData(form);
                 void x.run(async () => {
-                  const rows = csv
-                    .trim()
-                    .split(/\r?\n/)
-                    .flatMap((line) => {
-                      const [d = "", name = "", v = ""] = line.split(";");
-                      return add(d, name, readAmount(v), 1, "");
-                    });
-                  if (
-                    rows.some((r) =>
-                      purchases.some(
-                        (p) =>
-                          p.data["date"] === r.data["date"] &&
-                          p.amount === r.amount &&
-                          p.name === r.name,
-                      ),
-                    )
-                  )
-                    throw Error("Possível duplicidade. Confira as compras existentes.");
-                  await x.save(rows, "Importação de fatura");
-                  paste("");
-                })
-              }
+                  await x.save(
+                    add(
+                      field(f, "date"),
+                      field(f, "name"),
+                      readAmount(field(f, "amount")),
+                      Number(f.get("count")),
+                      field(f, "category"),
+                    ),
+                    "Compra ou crédito na fatura",
+                  );
+                  form.reset();
+                });
+              }}
             >
-              Importar
-            </button>
+              <label>
+                Data da compra
+                <input type="date" name="date" required defaultValue={iso()} />
+              </label>
+              <label>
+                Descrição
+                <input name="name" required />
+              </label>
+              <label>
+                Valor (− para crédito/devolução)
+                <input name="amount" required />
+              </label>
+              <label>
+                Parcelas
+                <input name="count" required type="number" min="1" max="360" defaultValue={1} />
+              </label>
+              <Category x={x} />
+              <button>Lançar</button>
+            </form>
+            <details>
+              <summary>Importar fatura CSV</summary>
+              <p>
+                Sem cabeçalho. Uma compra por linha, no formato AAAA-MM-DD;Descrição;Valor. Confira
+                antes de importar.
+              </p>
+              <input
+                type="file"
+                accept=".csv"
+                onChange={async (e) => paste((await e.target.files?.[0]?.text()) ?? "")}
+              />
+              <textarea value={csv} onChange={(e) => paste(e.target.value)} />
+              <button
+                disabled={!csv || x.busy}
+                onClick={() =>
+                  void x.run(async () => {
+                    const rows = csv
+                      .trim()
+                      .split(/\r?\n/)
+                      .flatMap((line) => {
+                        const [d = "", name = "", v = ""] = line.split(";");
+                        return add(d, name, readAmount(v), 1, "");
+                      });
+                    if (
+                      rows.some((r) =>
+                        purchases.some(
+                          (p) =>
+                            p.data["date"] === r.data["date"] &&
+                            p.amount === r.amount &&
+                            p.name === r.name,
+                        ),
+                      )
+                    )
+                      throw Error("Possível duplicidade. Confira as compras existentes.");
+                    await x.save(rows, "Importação de fatura");
+                    paste("");
+                  })
+                }
+              >
+                Importar
+              </button>
+            </details>
+            <h2>Faturas por vencimento</h2>
+            {bills.map((d) => {
+              const rows = statement
+                .filter((s) => s.date === d && openAmount(s))
+                .sort((a, b) => b.amount - a.amount);
+              return (
+                <section key={d}>
+                  <h2>
+                    {formatDate(d)} · Saldo {money(-sum(rows, openAmount))}
+                  </h2>
+                  {sum(rows, openAmount) < 0 && <Settlement x={x} rows={rows} />}
+                </section>
+              );
+            })}
+            <Grid
+              headers={["Compra", "Vencimento", "Histórico", "Categoria", "Valor", "Em aberto"]}
+              rows={statement.map((r) => [
+                formatDate(r.data["date"]),
+                formatDate(r.date),
+                r.name,
+                x.categories.find((c) => c.id === r.data["category"])?.name ?? "",
+                -r.amount,
+                -openAmount(r),
+              ])}
+            />
+            <p>
+              Compras alimentam a projeção das faturas. A baixa vincula pagamentos já existentes.
+              Somente os lançamentos contábeis alimentam a DRE.
+            </p>
           </details>
-          <h2>Faturas por vencimento</h2>
-          {bills.map((d) => {
-            const rows = statement
-              .filter((s) => s.date === d && openAmount(s))
-              .sort((a, b) => b.amount - a.amount);
-            return (
-              <section key={d}>
-                <h2>
-                  {formatDate(d)} · Saldo {money(-sum(rows, openAmount))}
-                </h2>
-                {sum(rows, openAmount) < 0 && <Settlement x={x} rows={rows} />}
-              </section>
-            );
-          })}
-          <Grid
-            headers={["Compra", "Vencimento", "Histórico", "Categoria", "Valor", "Em aberto"]}
-            rows={statement.map((r) => [
-              formatDate(r.data["date"]),
-              formatDate(r.date),
-              r.name,
-              x.categories.find((c) => c.id === r.data["category"])?.name ?? "",
-              -r.amount,
-              -openAmount(r),
-            ])}
-          />
-          <p>
-            Compras alimentam a projeção das faturas. A baixa vincula pagamentos já existentes.
-            Somente os lançamentos contábeis alimentam a DRE.
-          </p>
         </>
       )}
     </>
@@ -1545,7 +1560,7 @@ export function Cashflow({ x }: Props) {
   return (
     <>
       <div className="tools">
-        {[30, 60, 90].map((n) => (
+        {[30, 60, 90, 365].map((n) => (
           <button className={n === days ? "primary" : ""} key={n} onClick={() => set(n)}>
             {n} dias
           </button>
@@ -1560,8 +1575,8 @@ export function Cashflow({ x }: Props) {
         }}
       />
       <p>
-        Inclui títulos vencidos em aberto e parcelas de cartão. Confira as baixas antes de usar a
-        projeção.
+        Inclui títulos em aberto e uma previsão por cartão e vencimento. Confira as baixas antes de
+        usar a projeção.
       </p>
       <Grid headers={["Vencimento", "Descrição", "Fluxo", "Acumulado", "Alerta"]} rows={result} />
     </>

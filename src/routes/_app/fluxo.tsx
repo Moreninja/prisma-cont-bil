@@ -1,7 +1,5 @@
-import { createFileRoute, redirect } from "@tanstack/react-router";
-
+import { createFileRoute } from "@tanstack/react-router";
+import { Workbench } from "@/components/workbench/workbench";
 export const Route = createFileRoute("/_app/fluxo")({
-  beforeLoad: () => {
-    throw redirect({ to: "/dashboard" });
-  },
+  component: () => <Workbench page="fluxo" title="Fluxo de caixa projetado" />,
 });

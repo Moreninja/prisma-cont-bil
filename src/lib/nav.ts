@@ -29,6 +29,7 @@ export interface NavItem {
     | "/pendencias"
     | "/extratos"
     | "/cartoes"
+    | "/fluxo"
     | "/importacoes"
     | "/lancamentos"
     | "/saldos-abertura"
@@ -75,6 +76,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: "/extratos", title: "Extratos Bancários", icon: Landmark },
       { to: "/cartoes", title: "Cartões de Crédito", icon: CreditCard },
+      { to: "/fluxo", title: "Fluxo de Caixa", icon: ArrowLeftRight },
       { to: "/importacoes", title: "Importações", icon: Upload },
     ],
   },
